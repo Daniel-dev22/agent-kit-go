@@ -55,6 +55,10 @@ var (
 	ErrSessionGone = errors.New("storage: upload part is gone")
 	// ErrSessionClosed: the handle already finished or aborted.
 	ErrSessionClosed = errors.New("storage: upload handle closed")
+	// ErrModeMasked: the process umask removed bits from the requested file mode.
+	// The stage never chmods (see openPart), so the host must run with a umask that
+	// leaves the mode intact (the agent sets umask 0 once, at start).
+	ErrModeMasked = errors.New("storage: process umask masked the upload mode")
 	// ErrReservedPath: the target is inside a directory the caller reserved.
 	ErrReservedPath = errors.New("storage: upload target is inside a reserved directory")
 )
@@ -234,7 +238,7 @@ func OpenOffsetStage(root *os.Root, target string, size int64, opts OffsetOption
 		}
 	}
 
-	st, err := openPart(root, part, size)
+	st, err := openPart(root, part, size, opts.Mode&0o666)
 	if err != nil {
 		if created {
 			_ = opts.Sessions.Delete(id)
@@ -274,11 +278,16 @@ func devIno(fi fs.FileInfo) (dev, ino uint64) {
 	return 0, 0
 }
 
-func openPart(root *os.Root, part string, size int64) (*OffsetStage, error) {
+func openPart(root *os.Root, part string, size int64, mode os.FileMode) (*OffsetStage, error) {
 	if fi, err := root.Lstat(part); err == nil && !fi.Mode().IsRegular() {
 		return nil, fmt.Errorf("part %s is not a regular file", part)
 	}
-	f, err := root.OpenFile(part, os.O_RDWR|os.O_CREATE, 0o600)
+	// The part is created with its final permission bits: a path or fd chmod is a
+	// syscall (fchmod/fchmodat) a confined file server's seccomp profile omits, and a
+	// process-wide umask change would race across goroutines. The kernel applies the
+	// process umask to this mode, so Finish verifies the result and refuses loudly
+	// (ErrModeMasked) instead of publishing a narrower mode than was asked for.
+	f, err := root.OpenFile(part, os.O_RDWR|os.O_CREATE, mode)
 	if err != nil {
 		return nil, err
 	}
@@ -359,14 +368,21 @@ func (s *OffsetStage) verifyLinked() error {
 
 // lockPart takes the cross-handle exclusion and returns its release.
 func (s *OffsetStage) lockPart() (func(), error) {
+	// An open-file-description lock (F_OFD_SETLK), not flock(2): it excludes another
+	// open file description in this process as well as other processes, and it needs
+	// only fcntl, which a seccomp allowlist for a file server already carries.
 	fd := int(s.f.Fd())
-	if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		if errors.Is(err, unix.EWOULDBLOCK) {
+	lk := unix.Flock_t{Type: unix.F_WRLCK, Whence: 0, Start: 0, Len: 0}
+	if err := unix.FcntlFlock(uintptr(fd), unix.F_OFD_SETLK, &lk); err != nil {
+		if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EACCES) {
 			return nil, ErrUploadBusy
 		}
 		return nil, err
 	}
-	return func() { _ = unix.Flock(fd, unix.LOCK_UN) }, nil
+	return func() {
+		un := unix.Flock_t{Type: unix.F_UNLCK}
+		_ = unix.FcntlFlock(uintptr(fd), unix.F_OFD_SETLK, &un)
+	}, nil
 }
 
 // begin is the common prologue of every operation: handle open, cross-handle
@@ -463,15 +479,15 @@ func (s *OffsetStage) Finish() (string, error) {
 	if have != s.rec.Size {
 		return "", fmt.Errorf("%w: %d of %d bytes", ErrUploadIncomplete, have, s.rec.Size)
 	}
-	if err := s.f.Chmod(s.mode); err != nil {
-		return "", err
-	}
 	if err := s.sync(); err != nil {
 		return "", err
 	}
 	fi, err := s.f.Stat()
 	if err != nil {
 		return "", err
+	}
+	if got := fi.Mode().Perm(); got != s.mode {
+		return "", fmt.Errorf("%w: part is %04o, wanted %04o", ErrModeMasked, got, s.mode)
 	}
 	s.rec.PartDev, s.rec.PartIno = devIno(fi)
 	final, err := s.publishLocked()
