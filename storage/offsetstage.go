@@ -145,6 +145,10 @@ func PartPath(target, id string) string {
 	return dir + "." + base + ".part-" + id
 }
 
+// ValidUploadID reports whether id can name a session ([A-Za-z0-9_-], 1..64): a caller that
+// takes the id from a URL checks it before any lookup.
+func ValidUploadID(id string) bool { return validUploadID(id) }
+
 func validUploadID(id string) bool {
 	if id == "" || len(id) > 64 {
 		return false
