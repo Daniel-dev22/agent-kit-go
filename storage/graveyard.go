@@ -35,8 +35,7 @@ func (g Graveyard) Bury(fileID, livePath, displayName string, at time.Time) (str
 	if at.IsZero() {
 		at = time.Now().UTC()
 	}
-	stamp := at.UTC().Format("2006-01-02T15-04-05Z")
-	name := stamp + "__" + SanitizeName(displayName)
+	name := graveStamp(at) + "__" + SanitizeName(displayName)
 	dst := filepath.Join(g.AccountRoot, "graveyard", fileID, name)
 	if err := MoveAtomic(livePath, dst); err != nil {
 		return "", fmt.Errorf("bury %s: %w", livePath, err)
@@ -53,58 +52,8 @@ func (g Graveyard) Sweep(keepDays int, now time.Time) (int, error) {
 	if keepDays <= 0 {
 		return 0, nil
 	}
-	root := filepath.Join(g.AccountRoot, "graveyard")
-	if _, err := os.Stat(root); os.IsNotExist(err) {
-		return 0, nil
-	}
 	cutoff := now.UTC().Add(-time.Duration(keepDays) * 24 * time.Hour)
-	pruned := 0
-	var firstErr error
-
-	fileDirs, err := os.ReadDir(root)
-	if err != nil {
-		return 0, err
-	}
-	for _, fd := range fileDirs {
-		if !fd.IsDir() {
-			continue
-		}
-		fileDir := filepath.Join(root, fd.Name())
-		ents, err := os.ReadDir(fileDir)
-		if err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
-			continue
-		}
-		for _, e := range ents {
-			iso, _, ok := SplitVersionName(e.Name())
-			if !ok {
-				continue
-			}
-			// Replace dashes-in-time with colons to parse RFC3339-like.
-			t, err := parseGraveStamp(iso)
-			if err != nil {
-				continue
-			}
-			if t.Before(cutoff) {
-				p := filepath.Join(fileDir, e.Name())
-				if rmErr := os.Remove(p); rmErr != nil && !os.IsNotExist(rmErr) {
-					if firstErr == nil {
-						firstErr = rmErr
-					}
-					continue
-				}
-				pruned++
-			}
-		}
-		// If the file's graveyard subdir is now empty, remove it too.
-		remaining, _ := os.ReadDir(fileDir)
-		if len(remaining) == 0 {
-			_ = os.Remove(fileDir)
-		}
-	}
-	return pruned, firstErr
+	return sweepStamped(osGraveFS{}, filepath.Join(g.AccountRoot, "graveyard"), cutoff, nil)
 }
 
 // FileGraveyardDir returns the directory under graveyard/<fileID> holding one
