@@ -1,0 +1,184 @@
+package storage
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path"
+	"strings"
+	"time"
+)
+
+// Upload session states. open: bytes are arriving. publishing: Finish chose
+// Final and is renaming the part (a crash here is recovered by the part's
+// recorded dev/ino). done: published; a retried Finish answers Final.
+const (
+	SessionOpen       = "open"
+	SessionPublishing = "publishing"
+	SessionDone       = "done"
+)
+
+var (
+	// ErrSessionMismatch: the id exists but was opened for another target or size.
+	ErrSessionMismatch = errors.New("storage: upload session belongs to another target or size")
+	// ErrSessionNotFound: no record for the id.
+	ErrSessionNotFound = errors.New("storage: upload session not found")
+)
+
+// UploadSession is the durable record of one upload. The offset is NOT in it
+// (it is the part file's size); this holds what a restart, a retry and the
+// stale-part sweep need and the part cannot say: where it is going, how big it
+// was declared, what the client's precondition was, and whether it already
+// published.
+type UploadSession struct {
+	ID         string         `json:"id"`
+	Target     string         `json:"target"`
+	Size       int64          `json:"size"`
+	OnConflict ConflictPolicy `json:"on_conflict"`
+	IfMatch    string         `json:"if_match,omitempty"` // opaque to the kit: the caller's precondition, re-checked at complete
+	Created    time.Time      `json:"created"`
+	State      string         `json:"state"`
+	Final      string         `json:"final,omitempty"`    // set from publishing on
+	PartDev    uint64         `json:"part_dev,omitempty"` // identity of the part being published
+	PartIno    uint64         `json:"part_ino,omitempty"`
+}
+
+// SessionDoneError is returned by OpenOffsetStage for a session that already
+// published: the caller answers its retried /complete with Final.
+type SessionDoneError struct{ Final string }
+
+func (e *SessionDoneError) Error() string { return "storage: upload already published as " + e.Final }
+
+// UploadSessions keeps session records in one directory inside an os.Root,
+// <dir>/<id>.json, each written atomically. The directory must be one the
+// listing and the write routes treat as reserved.
+type UploadSessions struct {
+	root *os.Root
+	dir  string
+}
+
+// NewUploadSessions binds the record directory (slash-separated, relative).
+func NewUploadSessions(root *os.Root, dir string) (*UploadSessions, error) {
+	if root == nil {
+		return nil, errors.New("storage: NewUploadSessions requires a root")
+	}
+	if !fs.ValidPath(dir) || dir == "." {
+		return nil, fmt.Errorf("storage: invalid sessions dir %q", dir)
+	}
+	return &UploadSessions{root: root, dir: dir}, nil
+}
+
+// Dir is the record directory relative to the root.
+func (u *UploadSessions) Dir() string { return u.dir }
+
+func (u *UploadSessions) recordPath(id string) string { return path.Join(u.dir, id+".json") }
+
+// Get returns the record, or ErrSessionNotFound.
+func (u *UploadSessions) Get(id string) (UploadSession, error) {
+	if !validUploadID(id) {
+		return UploadSession{}, fmt.Errorf("storage: invalid upload id %q", id)
+	}
+	raw, err := fs.ReadFile(u.root.FS(), u.recordPath(id))
+	if errors.Is(err, fs.ErrNotExist) {
+		return UploadSession{}, ErrSessionNotFound
+	}
+	if err != nil {
+		return UploadSession{}, err
+	}
+	var s UploadSession
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return UploadSession{}, fmt.Errorf("storage: upload session %s unreadable: %w", id, err)
+	}
+	return s, nil
+}
+
+// Put writes the record atomically and durably (file fsync, rename, dir fsync).
+func (u *UploadSessions) Put(s UploadSession) error {
+	if !validUploadID(s.ID) {
+		return fmt.Errorf("storage: invalid upload id %q", s.ID)
+	}
+	raw, err := json.Marshal(s)
+	if err != nil {
+		return err
+	}
+	if err := u.root.MkdirAll(u.dir, 0o700); err != nil {
+		return err
+	}
+	if err := rootWriteFileAtomic(u.root, u.recordPath(s.ID), raw, 0o600); err != nil {
+		return err
+	}
+	rootSyncDir(u.root, u.dir)
+	return nil
+}
+
+// Delete removes the record; a missing one is not an error.
+func (u *UploadSessions) Delete(id string) error {
+	if !validUploadID(id) {
+		return fmt.Errorf("storage: invalid upload id %q", id)
+	}
+	if err := u.root.Remove(u.recordPath(id)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// Sweep removes records older than maxAge and, for a session that never
+// published, its part file too. It returns how many sessions it removed. A
+// record is judged by its Created stamp; one that cannot be read is judged by
+// its file's mtime and removed without a part (its target is unknown).
+func (u *UploadSessions) Sweep(maxAge time.Duration, now time.Time) (int, error) {
+	if maxAge <= 0 {
+		return 0, nil
+	}
+	ents, err := fs.ReadDir(u.root.FS(), u.dir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	removed := 0
+	var errs error
+	for _, e := range ents {
+		name := e.Name()
+		if e.IsDir() {
+			continue
+		}
+		if strings.HasSuffix(name, ".json.tmp") {
+			if info, ierr := e.Info(); ierr == nil && now.Sub(info.ModTime()) > maxAge {
+				_ = u.root.Remove(path.Join(u.dir, name))
+			}
+			continue
+		}
+		id, ok := strings.CutSuffix(name, ".json")
+		if !ok || !validUploadID(id) {
+			continue
+		}
+		s, gerr := u.Get(id)
+		age := now.Sub(s.Created)
+		if gerr != nil {
+			info, ierr := e.Info()
+			if ierr != nil {
+				continue
+			}
+			age = now.Sub(info.ModTime())
+		}
+		if age <= maxAge {
+			continue
+		}
+		if gerr == nil && s.State != SessionDone {
+			if rerr := u.root.Remove(PartPath(s.Target, id)); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
+				errs = errors.Join(errs, rerr)
+				continue
+			}
+		}
+		if rerr := u.root.Remove(path.Join(u.dir, name)); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
+			errs = errors.Join(errs, rerr)
+			continue
+		}
+		removed++
+	}
+	return removed, errs
+}

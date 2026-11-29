@@ -19,27 +19,41 @@ import (
 // atomic same-filesystem rename and the root's escape protection covers it.
 const DefaultRootGraveyardDir = ".graveyard"
 
-// rootGraveMetaSuffix marks the sidecar written beside each buried payload.
-const rootGraveMetaSuffix = ".orig.json"
+const (
+	rootGraveMetaSuffix = ".json"
+	// measureBudget bounds the synchronous walk Bury does for the entry/byte
+	// counts. Past it the sidecar is flagged Partial and SweepBounded completes it
+	// off the request path.
+	measureBudget = 100_000
+	// orphanSidecarGrace is how long a sidecar with no bucket is left alone: a
+	// Bury writes its sidecar before the rename and must never lose it to a sweep.
+	orphanSidecarGrace = 10 * time.Minute
+)
 
-// ErrInGraveyard is returned when asked to bury the graveyard itself or
-// something already inside it.
-var ErrInGraveyard = errors.New("storage: path is the graveyard or inside it")
+// ErrInGraveyard is returned when asked to bury the graveyard itself, something
+// already inside it, or a directory that contains it.
+var ErrInGraveyard = errors.New("storage: path is, is inside, or contains the graveyard")
 
 // RootGraveyard is the os.Root variant of Graveyard: delete-to-trash for a
 // confined tree. Layout, one bucket per burial:
 //
-//	<dir>/<bucketID>/<iso>__<sanitizedName>
-//	<dir>/<bucketID>/<iso>__<sanitizedName>.orig.json   (original-path sidecar)
+//	<dir>/<bucketID>/<iso>__<sanitizedName>   the payload, alone in its bucket
+//	<dir>/<bucketID>.json                     the original-path sidecar
 //
-// The bucket/<iso>__ shape is the legacy Graveyard's, so retention is the one
-// shared sweepStamped core. The sidecar is written BEFORE the rename: a crash
-// leaves at worst an orphan sidecar (swept by its stamp, ignored by List),
-// never a payload whose origin is lost. A payload without a sidecar (legacy or
-// hand-placed) still lists, with HasMeta=false, and sweeps by its stamp.
+// The sidecar lives BESIDE the bucket, not inside it, so no payload name can
+// ever collide with it. The bucket/<iso>__ shape is the legacy Graveyard's, so
+// retention is the one shared sweepStamped core. The sidecar is written BEFORE
+// the rename: a crash leaves at worst an orphan sidecar (swept once it is old
+// enough, ignored by List), never a payload whose origin is lost. A payload
+// without a matching sidecar (legacy or hand-placed) still lists, with
+// HasMeta=false, and sweeps by its stamp.
 type RootGraveyard struct {
 	root *os.Root
 	dir  string
+
+	// seams for the failure-path tests: the real os.Root operations by default.
+	rename func(oldrel, newrel string) error
+	link   func(oldrel, newrel string) error
 }
 
 // NewRootGraveyard binds a graveyard folder (slash-separated, relative, inside
@@ -54,20 +68,32 @@ func NewRootGraveyard(root *os.Root, dir string) (RootGraveyard, error) {
 	if !fs.ValidPath(dir) || dir == "." {
 		return RootGraveyard{}, fmt.Errorf("storage: invalid graveyard dir %q", dir)
 	}
-	return RootGraveyard{root: root, dir: dir}, nil
+	return RootGraveyard{root: root, dir: dir, rename: root.Rename, link: root.Link}, nil
 }
 
 // Dir returns the graveyard folder relative to the root.
 func (g RootGraveyard) Dir() string { return g.dir }
 
+// Contains reports whether rel is the graveyard or inside it.
+func (g RootGraveyard) Contains(rel string) bool {
+	rel = path.Clean(rel)
+	return rel == g.dir || strings.HasPrefix(rel, g.dir+"/")
+}
+
 // RootEntryMeta is the original-path sidecar: what Phase 4 restore needs and
 // what a recursive-delete confirmation shows.
+//
+// OrigPath is NOT trusted: anyone who can write inside the root can forge it.
+// Phase 4 restore must re-run fs.ValidPath and the graveyard check on it and
+// must never let it overwrite an existing file.
 type RootEntryMeta struct {
 	OrigPath  string    `json:"orig_path"`
 	Name      string    `json:"name"`
+	Payload   string    `json:"payload"` // <iso>__<name>: the payload this sidecar describes
 	IsDir     bool      `json:"is_dir"`
 	Entries   int64     `json:"entries"` // filesystem entries removed, the buried top entry included
 	Bytes     int64     `json:"bytes"`   // regular-file bytes beneath it
+	Partial   bool      `json:"partial"` // Entries/Bytes are lower bounds (budget hit or an unreadable subtree)
 	DeletedAt time.Time `json:"deleted_at"`
 }
 
@@ -77,7 +103,7 @@ type RootEntry struct {
 	Name    string // <iso>__<name>, the payload's name inside the bucket
 	Path    string // payload path relative to the root
 	Meta    RootEntryMeta
-	HasMeta bool // false: no readable sidecar (legacy, or a crash before it)
+	HasMeta bool // false: no readable sidecar for this payload (legacy, or a crash before it)
 }
 
 func newBucketID() (string, error) {
@@ -89,27 +115,39 @@ func newBucketID() (string, error) {
 }
 
 // measure counts the entries and regular-file bytes under rel (the top entry
-// included) without following symlinks.
-func measure(root *os.Root, rel string, top fs.FileInfo) (entries, bytes int64, err error) {
+// included) without following symlinks. It is best-effort bookkeeping and
+// never fails a delete: an unreadable subtree or a hit budget (budget > 0)
+// marks the result partial instead of returning an error.
+func measure(root *os.Root, rel string, top fs.FileInfo, budget int64) (entries, bytes int64, partial bool) {
 	if !top.IsDir() {
-		return 1, top.Size(), nil
+		return 1, top.Size(), false
 	}
-	err = fs.WalkDir(root.FS(), rel, func(_ string, d fs.DirEntry, werr error) error {
+	_ = fs.WalkDir(root.FS(), rel, func(_ string, d fs.DirEntry, werr error) error {
 		if werr != nil {
-			return werr
+			partial = true
+			if d != nil && d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
 		}
 		entries++
+		if budget > 0 && entries > budget {
+			partial = true
+			return fs.SkipAll
+		}
 		if d.Type().IsRegular() {
-			info, ierr := d.Info()
-			if ierr != nil {
-				return ierr
+			if info, ierr := d.Info(); ierr == nil {
+				bytes += info.Size()
+			} else {
+				partial = true
 			}
-			bytes += info.Size()
 		}
 		return nil
 	})
-	return entries, bytes, err
+	return entries, bytes, partial
 }
+
+func (g RootGraveyard) sidecarPath(id string) string { return path.Join(g.dir, id+rootGraveMetaSuffix) }
 
 // Bury moves rel (a file or a whole directory) into the graveyard and returns
 // the entry. A missing rel is an error satisfying errors.Is(err, fs.ErrNotExist)
@@ -117,62 +155,104 @@ func measure(root *os.Root, rel string, top fs.FileInfo) (entries, bytes int64, 
 // foreign-owned entry inside a sticky directory fails with the kernel's EPERM,
 // wrapped, and leaves nothing behind.
 func (g RootGraveyard) Bury(rel string, at time.Time) (RootEntry, error) {
+	return g.bury(rel, at, false)
+}
+
+// Preserve keeps a hard-linked copy of the FILE rel in the graveyard and leaves
+// rel in place. Replace uses it so the old content is recoverable while the
+// replacement is one atomic rename: there is no moment the path is absent. It
+// needs a filesystem with hard links; a directory is refused.
+func (g RootGraveyard) Preserve(rel string, at time.Time) (RootEntry, error) {
+	return g.bury(rel, at, true)
+}
+
+// Discard removes an entry's payload and sidecar (undoing a Preserve whose
+// replacement failed).
+func (g RootGraveyard) Discard(e RootEntry) error {
+	err := g.root.RemoveAll(path.Join(g.dir, e.ID))
+	if serr := g.root.Remove(g.sidecarPath(e.ID)); serr != nil && !errors.Is(serr, fs.ErrNotExist) {
+		err = errors.Join(err, serr)
+	}
+	return err
+}
+
+func (g RootGraveyard) bury(rel string, at time.Time, keep bool) (RootEntry, error) {
 	rel = path.Clean(rel)
 	if !fs.ValidPath(rel) || rel == "." {
 		return RootEntry{}, fmt.Errorf("storage: bury %q: invalid path", rel)
 	}
-	if rel == g.dir || strings.HasPrefix(rel, g.dir+"/") {
+	if g.Contains(rel) || strings.HasPrefix(g.dir, rel+"/") {
 		return RootEntry{}, ErrInGraveyard
 	}
 	top, err := g.root.Lstat(rel)
 	if err != nil {
 		return RootEntry{}, fmt.Errorf("bury %s: %w", rel, err)
 	}
+	if keep && !top.Mode().IsRegular() {
+		return RootEntry{}, fmt.Errorf("storage: preserve %s: not a regular file", rel)
+	}
 	if at.IsZero() {
 		at = time.Now().UTC()
 	}
-	entries, bytes, err := measure(g.root, rel, top)
-	if err != nil {
-		return RootEntry{}, fmt.Errorf("bury %s: measure: %w", rel, err)
-	}
+	entries, bytes, partial := measure(g.root, rel, top, measureBudget)
 	id, err := newBucketID()
 	if err != nil {
 		return RootEntry{}, err
 	}
-	name := graveStamp(at) + "__" + SanitizeName(path.Base(rel))
+	payloadName := graveStamp(at) + "__" + SanitizeName(path.Base(rel))
 	bucket := path.Join(g.dir, id)
-	dst := path.Join(bucket, name)
+	dst := path.Join(bucket, payloadName)
 	meta := RootEntryMeta{
-		OrigPath: rel, Name: path.Base(rel), IsDir: top.IsDir(),
-		Entries: entries, Bytes: bytes, DeletedAt: at.UTC(),
+		OrigPath: rel, Name: path.Base(rel), Payload: payloadName, IsDir: top.IsDir(),
+		Entries: entries, Bytes: bytes, Partial: partial, DeletedAt: at.UTC(),
 	}
-	payload, err := json.Marshal(meta)
+	raw, err := json.Marshal(meta)
 	if err != nil {
 		return RootEntry{}, err
 	}
 	if err := g.root.MkdirAll(bucket, 0o700); err != nil {
 		return RootEntry{}, fmt.Errorf("bury %s: %w", rel, err)
 	}
-	if err := rootWriteFileAtomic(g.root, dst+rootGraveMetaSuffix, payload, 0o600); err != nil {
+	rootSyncDir(g.root, g.dir)
+	if err := rootWriteFileAtomic(g.root, g.sidecarPath(id), raw, 0o600); err != nil {
 		_ = g.root.RemoveAll(bucket)
 		return RootEntry{}, fmt.Errorf("bury %s: sidecar: %w", rel, err)
 	}
-	if err := g.root.Rename(rel, dst); err != nil {
+	move := g.rename
+	if keep {
+		move = g.link
+	}
+	merr := move(rel, dst)
+	if errors.Is(merr, fs.ErrNotExist) {
+		// A concurrent sweep removed the empty bucket between MkdirAll and the
+		// move (rel itself was checked above). Recreate it once.
+		if mkerr := g.root.MkdirAll(bucket, 0o700); mkerr == nil {
+			merr = move(rel, dst)
+		}
+	}
+	if merr != nil {
 		_ = g.root.RemoveAll(bucket)
-		return RootEntry{}, fmt.Errorf("bury %s: %w", rel, err)
+		_ = g.root.Remove(g.sidecarPath(id))
+		return RootEntry{}, fmt.Errorf("bury %s: %w", rel, merr)
 	}
 	rootSyncDir(g.root, path.Dir(rel))
 	rootSyncDir(g.root, bucket)
-	return RootEntry{ID: id, Name: name, Path: dst, Meta: meta, HasMeta: true}, nil
+	rootSyncDir(g.root, g.dir)
+	return RootEntry{ID: id, Name: payloadName, Path: dst, Meta: meta, HasMeta: true}, nil
 }
 
-func isRootGraveMeta(name string) bool {
-	return strings.HasSuffix(name, rootGraveMetaSuffix) || strings.HasSuffix(name, rootGraveMetaSuffix+".tmp")
+func (g RootGraveyard) readSidecar(id string) (RootEntryMeta, bool) {
+	raw, err := fs.ReadFile(g.root.FS(), g.sidecarPath(id))
+	if err != nil {
+		return RootEntryMeta{}, false
+	}
+	var m RootEntryMeta
+	return m, json.Unmarshal(raw, &m) == nil
 }
 
 // List returns every buried payload, oldest first. A missing graveyard is an
-// empty list. A sidecar that is missing or unreadable degrades that entry to
-// HasMeta=false; it never fails the listing.
+// empty list. A sidecar that is missing, unreadable, or describes another
+// payload degrades that entry to HasMeta=false; it never fails the listing.
 func (g RootGraveyard) List() ([]RootEntry, error) {
 	fsys := g.root.FS()
 	buckets, err := fs.ReadDir(fsys, g.dir)
@@ -192,16 +272,14 @@ func (g RootGraveyard) List() ([]RootEntry, error) {
 		if err != nil {
 			continue
 		}
+		meta, haveMeta := g.readSidecar(b.Name())
 		for _, e := range ents {
-			if isRootGraveMeta(e.Name()) {
-				continue
-			}
 			if _, _, ok := SplitVersionName(e.Name()); !ok {
 				continue
 			}
 			ent := RootEntry{ID: b.Name(), Name: e.Name(), Path: path.Join(bucket, e.Name())}
-			if raw, rerr := fs.ReadFile(fsys, ent.Path+rootGraveMetaSuffix); rerr == nil {
-				ent.HasMeta = json.Unmarshal(raw, &ent.Meta) == nil
+			if haveMeta && meta.Payload == e.Name() {
+				ent.Meta, ent.HasMeta = meta, true
 			}
 			out = append(out, ent)
 		}
@@ -211,45 +289,147 @@ func (g RootGraveyard) List() ([]RootEntry, error) {
 }
 
 // Sweep prunes entries older than keepDays (the legacy retention core, so a
-// buried directory goes with RemoveAll and its sidecar beside it). The count
-// is of payloads. keepDays <= 0 is a no-op.
+// buried directory goes with RemoveAll), then sidecars whose bucket is gone.
+// The count is of payloads. keepDays <= 0 is a no-op.
 func (g RootGraveyard) Sweep(keepDays int, now time.Time) (int, error) {
 	if keepDays <= 0 {
 		return 0, nil
 	}
 	cutoff := now.UTC().Add(-time.Duration(keepDays) * 24 * time.Hour)
-	return sweepStamped(rootGraveFS{g.root}, g.dir, cutoff, func(n string) bool { return !isRootGraveMeta(n) })
+	n, err := sweepStamped(rootGraveFS{g.root}, g.dir, cutoff, nil)
+	return n, errors.Join(err, g.sweepOrphanSidecars(now))
+}
+
+// sweepOrphanSidecars removes <id>.json (and stray .tmp) files whose bucket no
+// longer exists and that are old enough not to belong to a Bury in flight.
+func (g RootGraveyard) sweepOrphanSidecars(now time.Time) error {
+	ents, err := fs.ReadDir(g.root.FS(), g.dir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	var errs error
+	for _, e := range ents {
+		name := e.Name()
+		if e.IsDir() {
+			continue
+		}
+		id, isMeta := strings.CutSuffix(name, rootGraveMetaSuffix)
+		if !isMeta && !strings.HasSuffix(name, rootGraveMetaSuffix+".tmp") {
+			continue
+		}
+		// A sidecar whose bucket exists is live; a .tmp is a crashed atomic write
+		// whatever its bucket does.
+		if isMeta {
+			if _, serr := g.root.Lstat(path.Join(g.dir, id)); serr == nil {
+				continue
+			}
+		}
+		info, ierr := e.Info()
+		if ierr != nil || now.Sub(info.ModTime()) < orphanSidecarGrace {
+			continue
+		}
+		if rerr := g.root.Remove(path.Join(g.dir, name)); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
+			errs = errors.Join(errs, rerr)
+		}
+	}
+	return errs
+}
+
+// SweepReport is what SweepBounded did and what it refused to do.
+type SweepReport struct {
+	Pruned    int         // payloads removed (age pass + size pass)
+	Bytes     int64       // recorded bytes left in the graveyard, oversized entries excluded
+	Oversized []RootEntry // entries bigger than the cap: never evicted by the size pass, aged out by time only
 }
 
 // SweepBounded is Sweep plus a size bound: after the age pass, the oldest
-// buckets are removed until the recorded bytes fit under maxBytes. Entries
-// with no sidecar are measured by walking. maxBytes <= 0 disables the bound.
-func (g RootGraveyard) SweepBounded(keepDays int, maxBytes int64, now time.Time) (int, error) {
+// buckets are removed until the recorded bytes fit under maxBytes. maxBytes <= 0
+// disables the bound.
+//
+// Policy for an entry that alone exceeds maxBytes (a user deletes a folder
+// bigger than the cap): it is EXEMPT from the size pass, excluded from the
+// total, and returned in Oversized so the caller can surface it. Evicting it
+// would also evict every older entry for nothing, and the cap is a bound on
+// history, not a reason to lose what was just deleted. It still ages out by time.
+//
+// Sizes come from the sidecar. A Partial sidecar is completed here (an unbudgeted
+// walk, off the request path) and rewritten, so the walk happens once. A payload
+// with no sidecar (legacy or hand-placed) is measured every sweep and counted as
+// Partial when unreadable.
+func (g RootGraveyard) SweepBounded(keepDays int, maxBytes int64, now time.Time) (SweepReport, error) {
 	pruned, err := g.Sweep(keepDays, now)
+	rep := SweepReport{Pruned: pruned}
 	if maxBytes <= 0 {
-		return pruned, err
+		return rep, err
 	}
 	ents, lerr := g.List()
 	if lerr != nil {
-		return pruned, errors.Join(err, lerr)
+		return rep, errors.Join(err, lerr)
 	}
-	sizes := make([]int64, len(ents))
-	var total int64
-	for i, e := range ents {
-		if e.HasMeta {
-			sizes[i] = e.Meta.Bytes
-		} else if info, serr := g.root.Lstat(e.Path); serr == nil {
-			_, sizes[i], _ = measure(g.root, e.Path, info)
+	type bucketInfo struct {
+		id    string
+		first string // oldest payload name, for ordering
+		size  int64
+		ents  []RootEntry
+	}
+	byID := map[string]*bucketInfo{}
+	var order []*bucketInfo
+	for _, e := range ents {
+		b := byID[e.ID]
+		if b == nil {
+			b = &bucketInfo{id: e.ID, first: e.Name}
+			byID[e.ID] = b
+			order = append(order, b)
 		}
-		total += sizes[i]
+		b.ents = append(b.ents, e)
+		sz := e.Meta.Bytes
+		if !e.HasMeta || e.Meta.Partial {
+			if info, serr := g.root.Lstat(e.Path); serr == nil {
+				_, bytes, partial := measure(g.root, e.Path, info, 0)
+				sz = bytes
+				if e.HasMeta && !partial {
+					m := e.Meta
+					m.Bytes, m.Partial = bytes, false
+					entries, _, _ := measure(g.root, e.Path, info, 0)
+					m.Entries = entries
+					if raw, merr := json.Marshal(m); merr == nil {
+						err = errors.Join(err, rootWriteFileAtomic(g.root, g.sidecarPath(e.ID), raw, 0o600))
+					}
+				}
+			} else {
+				err = errors.Join(err, serr)
+			}
+		}
+		b.size += sz
 	}
-	for i := 0; i < len(ents) && total > maxBytes; i++ {
-		if rmErr := g.root.RemoveAll(path.Join(g.dir, ents[i].ID)); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
+	slices.SortFunc(order, func(a, b *bucketInfo) int { return strings.Compare(a.first, b.first) })
+	var total int64
+	live := order[:0]
+	for _, b := range order {
+		if b.size > maxBytes {
+			rep.Oversized = append(rep.Oversized, b.ents...)
+			continue
+		}
+		total += b.size
+		live = append(live, b)
+	}
+	for _, b := range live {
+		if total <= maxBytes {
+			break
+		}
+		if rmErr := g.root.RemoveAll(path.Join(g.dir, b.id)); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
 			err = errors.Join(err, rmErr)
 			continue
 		}
-		total -= sizes[i]
-		pruned++
+		if serr := g.root.Remove(g.sidecarPath(b.id)); serr != nil && !errors.Is(serr, fs.ErrNotExist) {
+			err = errors.Join(err, serr)
+		}
+		total -= b.size
+		rep.Pruned += len(b.ents)
 	}
-	return pruned, err
+	rep.Bytes = total
+	return rep, err
 }

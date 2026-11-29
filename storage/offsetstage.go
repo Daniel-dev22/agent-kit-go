@@ -13,7 +13,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
 	"unicode/utf8"
+
+	"golang.org/x/sys/unix"
 )
 
 // Defaults for a browser upload: a 4 MiB chunk fits a 60 s proxy read timeout
@@ -28,7 +33,7 @@ type ConflictPolicy string
 
 const (
 	ConflictFail    ConflictPolicy = "fail"    // refuse, keep the existing file
-	ConflictReplace ConflictPolicy = "replace" // atomically replace a file
+	ConflictReplace ConflictPolicy = "replace" // atomically replace a file; the old content is kept in the graveyard
 	ConflictRename  ConflictPolicy = "rename"  // keep both: "name (1).ext"
 )
 
@@ -40,8 +45,18 @@ var (
 	ErrUploadTooLarge = errors.New("storage: upload larger than declared")
 	// ErrUploadIncomplete: Finish before every declared byte arrived.
 	ErrUploadIncomplete = errors.New("storage: upload incomplete")
-	// ErrConflict: the target exists and the policy refuses (or it is a directory).
+	// ErrConflict: the target exists and the policy refuses (or it is not a plain file).
 	ErrConflict = errors.New("storage: target exists")
+	// ErrUploadBusy: another handle (possibly in another request) is working on
+	// this session right now. Retry; nothing was written.
+	ErrUploadBusy = errors.New("storage: upload session busy")
+	// ErrSessionGone: the part is no longer where this handle left it (aborted,
+	// or its folder was deleted or replaced). Reopen the session.
+	ErrSessionGone = errors.New("storage: upload part is gone")
+	// ErrSessionClosed: the handle already finished or aborted.
+	ErrSessionClosed = errors.New("storage: upload handle closed")
+	// ErrReservedPath: the target is inside a directory the caller reserved.
+	ErrReservedPath = errors.New("storage: upload target is inside a reserved directory")
 )
 
 // OffsetError carries the offset the stage actually has.
@@ -58,16 +73,29 @@ type OffsetOptions struct {
 	OnConflict ConflictPolicy
 	ChunkSize  int64       // advertised to the client; default DefaultUploadChunk
 	MaxSize    int64       // per-file cap; default DefaultUploadMax
-	Mode       os.FileMode // final permission bits; execute bits are ALWAYS stripped. default 0o644
+	Mode       os.FileMode // final permission bits & 0o666 (execute, setuid, sticky are ALWAYS stripped); 0 means 0o644
+	IfMatch    string      // the caller's precondition, stored in the session record and handed back by Session()
+
+	// Sessions is required: it makes resume, retry-after-lost-response and the
+	// stale-part sweep possible.
+	Sessions *UploadSessions
+	// Graveyard is required for ConflictReplace: the replaced file is kept there.
+	Graveyard *RootGraveyard
+	// ReservedDirs are directories (graveyard, session folder) a target may not be in.
+	ReservedDirs []string
 }
 
 // OffsetStage is a sequential, offset-based resumable upload into an os.Root.
 //
 // The offset is the part file's size, never a counter: bytes that reached the
-// file before a cut still advance it, and it survives a restart with nothing
-// persisted beside the part. The part lives at <target dir>/.<name>.part-<id>
-// so Finish's rename is atomic on the same filesystem. Each Write fsyncs, so a
-// reported offset is a crash-consistent one.
+// file before a cut still advance it, and it survives a restart. The part
+// lives at <target dir>/.<name>.part-<id>. Each Write fsyncs, so a reported
+// offset is a crash-consistent one. The session record (UploadSessions) holds
+// what the part cannot say and makes Finish idempotent.
+//
+// One session is worked by one handle at a time ACROSS handles: every
+// operation takes an exclusive non-blocking flock on the part, so a second
+// request racing the first gets ErrUploadBusy instead of interleaving.
 //
 // It is the counterpart of ChunkStage (content-addressed, path strings): that
 // one needs the file's sha256 up front, this one does not.
@@ -76,12 +104,16 @@ type OffsetStage struct {
 	root   *os.Root
 	target string
 	part   string
-	id     string
-	size   int64
+	rec    UploadSession
 	chunk  int64
 	mode   os.FileMode
 	policy ConflictPolicy
+	sess   *UploadSessions
+	grave  *RootGraveyard
 	f      *os.File
+	closed bool
+	syncs  atomic.Int64 // fsyncs of the part, for the durability canaries
+	syncFn func() error // test seam; nil means f.Sync
 }
 
 const maxNameBytes = 255
@@ -92,10 +124,11 @@ func PartPath(target, id string) string {
 	dir, base := path.Split(path.Clean(target))
 	max := maxNameBytes - len(".") - len(".part-") - len(id)
 	if len(base) > max {
-		base = base[:max]
-		for !utf8.ValidString(base) {
-			base = base[:len(base)-1]
+		cut := max
+		for cut > 0 && !utf8.RuneStart(base[cut]) {
+			cut--
 		}
+		base = base[:cut]
 	}
 	return dir + "." + base + ".part-" + id
 }
@@ -113,15 +146,26 @@ func validUploadID(id string) bool {
 	return true
 }
 
+var stageBufPool = sync.Pool{New: func() any { b := make([]byte, 1<<20); return &b }}
+
 // OpenOffsetStage opens (or resumes) the session for target, declared to be
-// size bytes. The target's directory must already exist.
+// size bytes. The target's directory must already exist. A session that already
+// published returns a *SessionDoneError carrying the final path.
 func OpenOffsetStage(root *os.Root, target string, size int64, opts OffsetOptions) (*OffsetStage, error) {
 	if root == nil {
 		return nil, errors.New("storage: OpenOffsetStage requires a root")
 	}
+	if opts.Sessions == nil {
+		return nil, errors.New("storage: OpenOffsetStage requires Sessions")
+	}
 	target = path.Clean(target)
 	if !fs.ValidPath(target) || target == "." {
 		return nil, fmt.Errorf("storage: invalid upload target %q", target)
+	}
+	for _, d := range opts.ReservedDirs {
+		if target == d || strings.HasPrefix(target, d+"/") {
+			return nil, fmt.Errorf("%w: %s", ErrReservedPath, target)
+		}
 	}
 	if opts.ChunkSize <= 0 {
 		opts.ChunkSize = DefaultUploadChunk
@@ -136,7 +180,11 @@ func OpenOffsetStage(root *os.Root, target string, size int64, opts OffsetOption
 		opts.OnConflict = ConflictFail
 	}
 	switch opts.OnConflict {
-	case ConflictFail, ConflictReplace, ConflictRename:
+	case ConflictFail, ConflictRename:
+	case ConflictReplace:
+		if opts.Graveyard == nil {
+			return nil, errors.New("storage: ConflictReplace requires a Graveyard")
+		}
 	default:
 		return nil, fmt.Errorf("storage: unknown conflict policy %q", opts.OnConflict)
 	}
@@ -159,29 +207,126 @@ func OpenOffsetStage(root *os.Root, target string, size int64, opts OffsetOption
 		return nil, fmt.Errorf("upload %s: parent is not a directory", target)
 	}
 	part := PartPath(target, id)
-	f, err := root.OpenFile(part, os.O_RDWR|os.O_CREATE, 0o600)
+
+	rec, err := opts.Sessions.Get(id)
+	created := false
+	switch {
+	case errors.Is(err, ErrSessionNotFound):
+		rec = UploadSession{
+			ID: id, Target: target, Size: size, OnConflict: opts.OnConflict,
+			IfMatch: opts.IfMatch, Created: time.Now().UTC(), State: SessionOpen,
+		}
+		if err := opts.Sessions.Put(rec); err != nil {
+			return nil, fmt.Errorf("upload %s: session record: %w", target, err)
+		}
+		created = true
+	case err != nil:
+		return nil, err
+	case rec.Target != target || rec.Size != size:
+		return nil, fmt.Errorf("%w: %s (%d bytes)", ErrSessionMismatch, rec.Target, rec.Size)
+	case rec.State == SessionDone:
+		return nil, &SessionDoneError{Final: rec.Final}
+	case rec.State == SessionPublishing:
+		if done, derr := publishedBefore(root, part, rec); derr != nil {
+			return nil, derr
+		} else if done {
+			return nil, &SessionDoneError{Final: rec.Final}
+		}
+	}
+
+	st, err := openPart(root, part, size)
 	if err != nil {
+		if created {
+			_ = opts.Sessions.Delete(id)
+		}
 		return nil, fmt.Errorf("upload %s: %w", target, err)
 	}
-	st := &OffsetStage{
-		root: root, target: target, part: part, id: id, size: size,
-		chunk: opts.ChunkSize, mode: opts.Mode &^ 0o111 & 0o666, policy: opts.OnConflict, f: f,
+	st.target, st.rec = target, rec
+	st.chunk, st.mode, st.policy = opts.ChunkSize, opts.Mode&0o666, opts.OnConflict
+	st.sess, st.grave = opts.Sessions, opts.Graveyard
+	return st, nil
+}
+
+// publishedBefore decides a session left in "publishing" by a crash or a lost
+// response: with the part gone, it published iff the final path is the very
+// inode the part had. A different file at that path is somebody else's.
+func publishedBefore(root *os.Root, part string, rec UploadSession) (bool, error) {
+	if _, err := root.Lstat(part); err == nil {
+		return false, nil // part still here: Finish simply runs again
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return false, err
 	}
-	if have, err := st.offsetLocked(); err != nil {
+	fi, err := root.Lstat(rec.Final)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	dev, ino := devIno(fi)
+	return dev == rec.PartDev && ino == rec.PartIno && ino != 0, nil
+}
+
+func devIno(fi fs.FileInfo) (dev, ino uint64) {
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+		return uint64(st.Dev), uint64(st.Ino)
+	}
+	return 0, 0
+}
+
+func openPart(root *os.Root, part string, size int64) (*OffsetStage, error) {
+	if fi, err := root.Lstat(part); err == nil && !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("part %s is not a regular file", part)
+	}
+	f, err := root.OpenFile(part, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	st := &OffsetStage{root: root, part: part, f: f}
+	if err := st.verifyLinked(); err != nil {
 		_ = f.Close()
 		return nil, err
-	} else if have > size {
+	}
+	have, err := st.offsetLocked()
+	if err != nil {
 		_ = f.Close()
-		return nil, fmt.Errorf("%w: part is %d bytes, declared %d", ErrUploadTooLarge, have, size)
+		return nil, err
+	}
+	if have > size {
+		// Only a failed truncate in a previous Write leaves a part longer than the
+		// declared size (the record pins the size); cut it back so the session is
+		// not wedged.
+		if err := f.Truncate(size); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+		if err := st.sync(); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
 	}
 	return st, nil
 }
 
 // ID is the session id (minted if none was given).
-func (s *OffsetStage) ID() string { return s.id }
+func (s *OffsetStage) ID() string { return s.rec.ID }
 
 // ChunkSize is the chunk size to advertise to the client.
 func (s *OffsetStage) ChunkSize() int64 { return s.chunk }
+
+// Session is the session record this handle was opened with (IfMatch, Created...).
+func (s *OffsetStage) Session() UploadSession { return s.rec }
+
+// Syncs is how many times the part was fsynced through this handle.
+func (s *OffsetStage) Syncs() int64 { return s.syncs.Load() }
+
+func (s *OffsetStage) sync() error {
+	s.syncs.Add(1)
+	if s.syncFn != nil {
+		return s.syncFn() // test seam: injected fsync failure
+	}
+	return s.f.Sync()
+}
 
 func (s *OffsetStage) offsetLocked() (int64, error) {
 	fi, err := s.f.Stat()
@@ -191,22 +336,82 @@ func (s *OffsetStage) offsetLocked() (int64, error) {
 	return fi.Size(), nil
 }
 
+// verifyLinked fails with ErrSessionGone unless the part path still names the
+// inode this handle holds: an Abort from another handle, a deleted or replaced
+// parent folder, or a planted symlink all show up here.
+func (s *OffsetStage) verifyLinked() error {
+	lfi, err := s.root.Lstat(s.part)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return ErrSessionGone
+		}
+		return err
+	}
+	ffi, err := s.f.Stat()
+	if err != nil {
+		return err
+	}
+	if !lfi.Mode().IsRegular() || !os.SameFile(lfi, ffi) {
+		return ErrSessionGone
+	}
+	return nil
+}
+
+// lockPart takes the cross-handle exclusion and returns its release.
+func (s *OffsetStage) lockPart() (func(), error) {
+	fd := int(s.f.Fd())
+	if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			return nil, ErrUploadBusy
+		}
+		return nil, err
+	}
+	return func() { _ = unix.Flock(fd, unix.LOCK_UN) }, nil
+}
+
+// begin is the common prologue of every operation: handle open, cross-handle
+// lock held, part still ours.
+func (s *OffsetStage) begin() (release func(), err error) {
+	if s.closed {
+		return nil, ErrSessionClosed
+	}
+	release, err = s.lockPart()
+	if err != nil {
+		return nil, err
+	}
+	if err := s.verifyLinked(); err != nil {
+		release()
+		return nil, err
+	}
+	return release, nil
+}
+
 // Offset is how many bytes are on disk.
 func (s *OffsetStage) Offset() (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return 0, ErrSessionClosed
+	}
 	return s.offsetLocked()
 }
 
 // Write appends r at offset, which must equal the stage's offset (else an
 // *OffsetError, errors.Is ErrOffsetMismatch). It returns the new offset even
 // on a mid-body error: whatever reached the file counts, and is fsynced, so
-// the client resumes from the number returned. A body past the declared size
-// is cut back to it and reported as ErrUploadTooLarge. Concurrent Writes
-// serialize; the loser sees the mismatch.
+// the client resumes from the number returned. A failed fsync cuts the part
+// back to where it was and returns that offset with the error: bytes that may
+// not be durable are never reported. A body past the declared size is cut
+// back to it and reported as ErrUploadTooLarge. Concurrent Writes, through one
+// handle or several, never interleave: the loser gets ErrUploadBusy.
 func (s *OffsetStage) Write(ctx context.Context, offset int64, r io.Reader) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	release, err := s.begin()
+	if err != nil {
+		return 0, err
+	}
+	defer release()
 	have, err := s.offsetLocked()
 	if err != nil {
 		return 0, err
@@ -214,111 +419,204 @@ func (s *OffsetStage) Write(ctx context.Context, offset int64, r io.Reader) (int
 	if offset != have {
 		return have, &OffsetError{Have: have}
 	}
-	remaining := s.size - have
-	bufPtr := bufPool.Get().(*[]byte)
+	remaining := s.rec.Size - have
+	bufPtr := stageBufPool.Get().(*[]byte)
 	n, copyErr := io.CopyBuffer(writerOnly{io.NewOffsetWriter(s.f, have)},
 		&ctxReader{ctx: ctx, r: io.LimitReader(r, remaining+1)}, *bufPtr)
-	bufPool.Put(bufPtr)
+	stageBufPool.Put(bufPtr)
 	if n > remaining {
 		n = remaining
-		if terr := s.f.Truncate(s.size); terr != nil {
-			return have + n, terr
+		if terr := s.f.Truncate(s.rec.Size); terr != nil {
+			return have + n, errors.Join(ErrUploadTooLarge, terr)
 		}
 		copyErr = ErrUploadTooLarge
 	}
 	// Durable before reporting: a crash after this returns cannot lose bytes
 	// the client was told arrived.
-	if serr := s.f.Sync(); serr != nil && copyErr == nil {
-		copyErr = serr
+	if serr := s.sync(); serr != nil {
+		_ = s.f.Truncate(have)
+		return have, errors.Join(serr, copyErr)
 	}
 	return have + n, copyErr
 }
 
 // Finish publishes the part under the target per the conflict policy and
 // returns the final path (it differs from the target only under
-// ConflictRename). Fail and Rename use a hard link, which cannot clobber, so
-// two racing finishes can never both win; Replace uses an atomic rename. The
-// stage is closed afterwards.
+// ConflictRename). Fail and Rename use renameat2(RENAME_NOREPLACE), which
+// cannot clobber and leaves no second name behind, so two racing finishes can
+// never both win and a crash cannot duplicate the file; Replace keeps the old
+// content in the graveyard and swaps the part in with one atomic rename. A
+// retried Finish (lost response, crash) is answered by OpenOffsetStage's
+// *SessionDoneError. The handle is closed afterwards.
 func (s *OffsetStage) Finish() (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	release, err := s.begin()
+	if err != nil {
+		return "", err
+	}
+	defer release()
 	have, err := s.offsetLocked()
 	if err != nil {
 		return "", err
 	}
-	if have != s.size {
-		return "", fmt.Errorf("%w: %d of %d bytes", ErrUploadIncomplete, have, s.size)
+	if have != s.rec.Size {
+		return "", fmt.Errorf("%w: %d of %d bytes", ErrUploadIncomplete, have, s.rec.Size)
 	}
 	if err := s.f.Chmod(s.mode); err != nil {
 		return "", err
 	}
-	if err := s.f.Sync(); err != nil {
+	if err := s.sync(); err != nil {
 		return "", err
 	}
+	fi, err := s.f.Stat()
+	if err != nil {
+		return "", err
+	}
+	s.rec.PartDev, s.rec.PartIno = devIno(fi)
 	final, err := s.publishLocked()
 	if err != nil {
 		return "", err
 	}
 	_ = s.f.Close()
+	s.closed = true
+	// Best effort: if this write is lost the record still says "publishing"
+	// with the part's identity, and publishedBefore reaches the same answer.
+	s.rec.State, s.rec.Final = SessionDone, final
+	_ = s.sess.Put(s.rec)
 	rootSyncDir(s.root, path.Dir(final))
 	return final, nil
+}
+
+// markPublishing records the destination and the part's identity BEFORE the
+// rename, so a crash after it is recoverable.
+func (s *OffsetStage) markPublishing(final string) error {
+	s.rec.State, s.rec.Final = SessionPublishing, final
+	return s.sess.Put(s.rec)
+}
+
+func (s *OffsetStage) revertOpen() {
+	s.rec.State, s.rec.Final = SessionOpen, ""
+	_ = s.sess.Put(s.rec)
 }
 
 func (s *OffsetStage) publishLocked() (string, error) {
 	switch s.policy {
 	case ConflictReplace:
-		if fi, err := s.root.Lstat(s.target); err == nil && fi.IsDir() {
-			return "", fmt.Errorf("%w: %s is a directory", ErrConflict, s.target)
-		}
-		if err := s.root.Rename(s.part, s.target); err != nil {
-			return "", err
-		}
-		return s.target, nil
+		return s.replaceLocked()
 	case ConflictRename:
 		dir, base := path.Split(s.target)
 		ext := path.Ext(base)
 		stem := strings.TrimSuffix(base, ext)
+		if stem == "" { // ".bashrc" has no extension
+			stem, ext = base, ""
+		}
 		for i := 0; i <= 10000; i++ {
 			cand := s.target
 			if i > 0 {
-				cand = dir + stem + " (" + strconv.Itoa(i) + ")" + ext
+				suffix := " (" + strconv.Itoa(i) + ")" + ext
+				st := stem
+				if over := len(st) + len(suffix) - maxNameBytes; over > 0 {
+					cut := len(st) - over
+					for cut > 0 && !utf8.RuneStart(st[cut]) {
+						cut--
+					}
+					st = st[:cut]
+				}
+				cand = dir + st + suffix
 			}
-			err := s.root.Link(s.part, cand)
+			if err := s.markPublishing(cand); err != nil {
+				return "", err
+			}
+			err := RenameNoReplace(s.root, s.part, cand)
 			if err == nil {
-				_ = s.root.Remove(s.part)
 				return cand, nil
 			}
 			if !errors.Is(err, fs.ErrExist) {
+				s.revertOpen()
 				return "", err
 			}
 		}
+		s.revertOpen()
 		return "", fmt.Errorf("%w: no free name for %s", ErrConflict, s.target)
 	default:
-		if err := s.root.Link(s.part, s.target); err != nil {
+		if err := s.markPublishing(s.target); err != nil {
+			return "", err
+		}
+		if err := RenameNoReplace(s.root, s.part, s.target); err != nil {
+			s.revertOpen()
 			if errors.Is(err, fs.ErrExist) {
 				return "", fmt.Errorf("%w: %s", ErrConflict, s.target)
 			}
 			return "", err
 		}
-		_ = s.root.Remove(s.part)
 		return s.target, nil
 	}
 }
 
-// Abort discards the session: closes and removes the part.
+func (s *OffsetStage) replaceLocked() (string, error) {
+	var kept *RootEntry
+	switch fi, err := s.root.Lstat(s.target); {
+	case err == nil && !fi.Mode().IsRegular():
+		return "", fmt.Errorf("%w: %s is not a regular file", ErrConflict, s.target)
+	case err == nil:
+		e, perr := s.grave.Preserve(s.target, time.Time{})
+		if perr != nil {
+			return "", fmt.Errorf("replace %s: keeping the old file: %w", s.target, perr)
+		}
+		kept = &e
+	case !errors.Is(err, fs.ErrNotExist):
+		return "", err
+	}
+	if err := s.markPublishing(s.target); err != nil {
+		s.discard(kept)
+		return "", err
+	}
+	if err := s.root.Rename(s.part, s.target); err != nil {
+		s.revertOpen()
+		s.discard(kept)
+		return "", err
+	}
+	return s.target, nil
+}
+
+func (s *OffsetStage) discard(e *RootEntry) {
+	if e != nil {
+		_ = s.grave.Discard(*e)
+	}
+}
+
+// Abort discards the session: removes the part and the record. It refuses
+// with ErrUploadBusy while another handle is writing.
 func (s *OffsetStage) Abort() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_ = s.f.Close()
-	if err := s.root.Remove(s.part); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if s.closed {
+		return ErrSessionClosed
+	}
+	release, err := s.lockPart()
+	if err != nil {
 		return err
 	}
-	return nil
+	defer release()
+	if s.verifyLinked() == nil {
+		if err := s.root.Remove(s.part); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
+	_ = s.f.Close()
+	s.closed = true
+	return s.sess.Delete(s.rec.ID)
 }
 
-// Close releases the handle and keeps the part, so the session can resume.
+// Close releases the handle and keeps the part and the record, so the session
+// can resume.
 func (s *OffsetStage) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	s.closed = true
 	return s.f.Close()
 }
