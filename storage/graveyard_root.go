@@ -19,12 +19,13 @@ import (
 // atomic same-filesystem rename and the root's escape protection covers it.
 const DefaultRootGraveyardDir = ".graveyard"
 
+// measureBudget bounds the synchronous walk Bury does for the entry/byte
+// counts. Past it the sidecar is flagged Partial and SweepBounded completes it
+// off the request path. A var so a test can lower it.
+var measureBudget int64 = 100_000
+
 const (
 	rootGraveMetaSuffix = ".json"
-	// measureBudget bounds the synchronous walk Bury does for the entry/byte
-	// counts. Past it the sidecar is flagged Partial and SweepBounded completes it
-	// off the request path.
-	measureBudget = 100_000
 	// orphanSidecarGrace is how long a sidecar with no bucket is left alone: a
 	// Bury writes its sidecar before the rename and must never lose it to a sweep.
 	orphanSidecarGrace = 10 * time.Minute

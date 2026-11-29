@@ -70,9 +70,14 @@ func BenchmarkOffsetStageUploadCutResume(b *testing.B) {
 	ctx := context.Background()
 	b.SetBytes(size)
 	b.ReportAllocs()
+	sessions, err := NewUploadSessions(root, ".uploads")
+	if err != nil {
+		b.Fatal(err)
+	}
 	for i := 0; i < b.N; i++ {
+		id := "bench" + strconv.Itoa(i) // a published session id is spent
 		open := func() *OffsetStage {
-			st, err := OpenOffsetStage(root, "big.bin", size, OffsetOptions{ID: "bench"})
+			st, err := OpenOffsetStage(root, "big.bin", size, OffsetOptions{ID: id, Sessions: sessions})
 			if err != nil {
 				b.Fatal(err)
 			}
