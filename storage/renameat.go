@@ -62,11 +62,33 @@ func renameAt2(root *os.Root, oldrel, newrel string, flags uint) error {
 	switch {
 	case rerr == nil:
 		return nil
-	case errors.Is(rerr, syscall.EINVAL), errors.Is(rerr, syscall.ENOSYS), errors.Is(rerr, syscall.ENOTSUP):
+	case errors.Is(rerr, syscall.ENOSYS), errors.Is(rerr, syscall.ENOTSUP):
+		return fmt.Errorf("rename %s -> %s: %w (%v)", oldrel, newrel, ErrNoReplaceUnsupported, rerr)
+	case errors.Is(rerr, syscall.EINVAL) && !flagSupported(od, flags):
 		return fmt.Errorf("rename %s -> %s: %w (%v)", oldrel, newrel, ErrNoReplaceUnsupported, rerr)
 	default:
+		// Includes EINVAL on a filesystem that does support the flag: the arguments are
+		// invalid, e.g. a directory moved into its own subtree.
 		return &os.LinkError{Op: "renameat2", Old: oldrel, New: newrel, Err: rerr}
 	}
+}
+
+// probeName cannot exist in any directory a caller manages (longer than a typical name, never
+// minted by the kit), so a supported renameat2 answers ENOENT for it.
+const probeName = ".storage-renameat2-probe-never-exists-0123456789abcdef"
+
+// flagSupported reports whether the filesystem behind d implements renameat2 with flags. EINVAL
+// from the real call means either "flag unsupported" or "bad arguments"; renaming a name that
+// does not exist tells them apart without touching anything: a supporting filesystem answers
+// ENOENT, an unsupporting one EINVAL.
+func flagSupported(d *os.File, flags uint) bool {
+	supported := false
+	_ = dirFd(d, func(fd int) error {
+		err := unix.Renameat2(fd, probeName, fd, probeName+"-to", flags)
+		supported = errors.Is(err, syscall.ENOENT)
+		return nil
+	})
+	return supported
 }
 
 // dirFd runs fn with the directory's fd without leaking it past the call.
