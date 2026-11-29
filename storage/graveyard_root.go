@@ -148,6 +148,14 @@ func measure(root *os.Root, rel string, top fs.FileInfo, budget int64) (entries,
 	return entries, bytes, partial
 }
 
+// MeasureTree counts the entries and regular-file bytes under rel, the top entry included, the
+// way a burial does, for a caller that reports what an operation touched. budget > 0 stops the
+// walk after that many entries and sets partial: the numbers are then lower bounds. It never
+// fails; an unreadable subtree also sets partial.
+func MeasureTree(root *os.Root, rel string, top fs.FileInfo, budget int64) (entries, bytes int64, partial bool) {
+	return measure(root, rel, top, budget)
+}
+
 func (g RootGraveyard) sidecarPath(id string) string { return path.Join(g.dir, id+rootGraveMetaSuffix) }
 
 // Bury moves rel (a file or a whole directory) into the graveyard and returns
