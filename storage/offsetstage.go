@@ -87,6 +87,13 @@ type OffsetOptions struct {
 	Graveyard *RootGraveyard
 	// ReservedDirs are directories (graveyard, session folder) a target may not be in.
 	ReservedDirs []string
+	// Precondition, when set, runs inside a ConflictReplace Finish under the part lock,
+	// right after the target is looked at and before the old file is preserved or anything
+	// is swapped, so a check made here cannot race another publisher. existing is nil when
+	// the target is absent. A non-nil error aborts the Finish untouched and is returned as
+	// is (the session stays open). It is not consulted for Fail or Rename, which never
+	// replace.
+	Precondition func(existing fs.FileInfo) error
 }
 
 // OffsetStage is a sequential, offset-based resumable upload into an os.Root.
@@ -114,6 +121,7 @@ type OffsetStage struct {
 	policy ConflictPolicy
 	sess   *UploadSessions
 	grave  *RootGraveyard
+	pre    func(fs.FileInfo) error
 	f      *os.File
 	closed bool
 	syncs  atomic.Int64 // fsyncs of the part, for the durability canaries
@@ -229,12 +237,12 @@ func OpenOffsetStage(root *os.Root, target string, size int64, opts OffsetOption
 	case rec.Target != target || rec.Size != size:
 		return nil, fmt.Errorf("%w: %s (%d bytes)", ErrSessionMismatch, rec.Target, rec.Size)
 	case rec.State == SessionDone:
-		return nil, &SessionDoneError{Final: rec.Final}
+		return nil, &SessionDoneError{Final: rec.Final, Session: rec}
 	case rec.State == SessionPublishing:
 		if done, derr := publishedBefore(root, part, rec); derr != nil {
 			return nil, derr
 		} else if done {
-			return nil, &SessionDoneError{Final: rec.Final}
+			return nil, &SessionDoneError{Final: rec.Final, Session: rec}
 		}
 	}
 
@@ -247,7 +255,7 @@ func OpenOffsetStage(root *os.Root, target string, size int64, opts OffsetOption
 	}
 	st.target, st.rec = target, rec
 	st.chunk, st.mode, st.policy = opts.ChunkSize, opts.Mode&0o666, opts.OnConflict
-	st.sess, st.grave = opts.Sessions, opts.Graveyard
+	st.sess, st.grave, st.pre = opts.Sessions, opts.Graveyard, opts.Precondition
 	return st, nil
 }
 
@@ -512,7 +520,7 @@ func (s *OffsetStage) markPublishing(final string) error {
 }
 
 func (s *OffsetStage) revertOpen() {
-	s.rec.State, s.rec.Final = SessionOpen, ""
+	s.rec.State, s.rec.Final, s.rec.Replaced, s.rec.TrashID = SessionOpen, "", false, ""
 	_ = s.sess.Put(s.rec)
 }
 
@@ -576,6 +584,11 @@ func (s *OffsetStage) replaceLocked() (string, error) {
 	case err == nil && !fi.Mode().IsRegular():
 		return "", fmt.Errorf("%w: %s is not a regular file", ErrConflict, s.target)
 	case err == nil:
+		if s.pre != nil {
+			if perr := s.pre(fi); perr != nil {
+				return "", perr
+			}
+		}
 		e, perr := s.grave.Preserve(s.target, time.Time{})
 		if perr != nil {
 			return "", fmt.Errorf("replace %s: keeping the old file: %w", s.target, perr)
@@ -583,6 +596,15 @@ func (s *OffsetStage) replaceLocked() (string, error) {
 		kept = &e
 	case !errors.Is(err, fs.ErrNotExist):
 		return "", err
+	default:
+		if s.pre != nil {
+			if perr := s.pre(nil); perr != nil {
+				return "", perr
+			}
+		}
+	}
+	if kept != nil {
+		s.rec.Replaced, s.rec.TrashID = true, kept.ID
 	}
 	if err := s.markPublishing(s.target); err != nil {
 		s.discard(kept)

@@ -43,11 +43,20 @@ type UploadSession struct {
 	Final      string         `json:"final,omitempty"`    // set from publishing on
 	PartDev    uint64         `json:"part_dev,omitempty"` // identity of the part being published
 	PartIno    uint64         `json:"part_ino,omitempty"`
+	// Replaced and TrashID are written BEFORE the publishing rename (with Final), so a
+	// retried Finish after a lost response still knows the publish replaced a file and where
+	// the old content went. They are false/empty for a Fail or Rename publish.
+	Replaced bool   `json:"replaced,omitempty"`
+	TrashID  string `json:"trash_id,omitempty"`
 }
 
 // SessionDoneError is returned by OpenOffsetStage for a session that already
-// published: the caller answers its retried /complete with Final.
-type SessionDoneError struct{ Final string }
+// published: the caller answers its retried /complete with Final (and Session for the
+// facts a retry must repeat: Replaced, TrashID, Size, IfMatch).
+type SessionDoneError struct {
+	Final   string
+	Session UploadSession
+}
 
 func (e *SessionDoneError) Error() string { return "storage: upload already published as " + e.Final }
 
@@ -111,6 +120,25 @@ func (u *UploadSessions) Put(s UploadSession) error {
 	}
 	rootSyncDir(u.root, u.dir)
 	return nil
+}
+
+// Count is how many session records exist (finished ones included until swept): the
+// caller's cap on open sessions.
+func (u *UploadSessions) Count() (int, error) {
+	ents, err := fs.ReadDir(u.root.FS(), u.dir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	n := 0
+	for _, e := range ents {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".json") {
+			n++
+		}
+	}
+	return n, nil
 }
 
 // Delete removes the record; a missing one is not an error.
