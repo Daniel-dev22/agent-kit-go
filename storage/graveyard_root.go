@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -166,7 +167,78 @@ func (g RootGraveyard) sidecarPath(id string) string { return path.Join(g.dir, i
 // checkDir is the one entry guard every operation runs first: the graveyard path must be absent
 // or a real directory this process owns (ErrForeignGraveyard otherwise), so a link or a foreign
 // folder planted at the name can never redirect a burial or a purge.
-func (g RootGraveyard) checkDir() error { return checkOwnedDir(g.root, g.dir) }
+//
+// The graveyard must also sit on the root's own device: a burial is one rename, and a graveyard on
+// another mount would fail it with EXDEV AFTER a replace had already swapped.
+func (g RootGraveyard) checkDir() error {
+	if err := checkOwnedDir(g.root, g.dir); err != nil {
+		return err
+	}
+	gi, err := g.root.Lstat(g.dir)
+	if err != nil {
+		return nil // absent: nothing exists to be foreign
+	}
+	ri, err := g.root.Lstat(".")
+	if err != nil {
+		return fmt.Errorf("%w: root: %v", ErrForeignGraveyard, err)
+	}
+	if devOf(gi) != devOf(ri) {
+		return fmt.Errorf("%w: %s is on another device than the root", ErrForeignGraveyard, g.dir)
+	}
+	return nil
+}
+
+// Check reports whether the graveyard is safe to use (ErrForeignGraveyard otherwise), so a caller
+// can refuse a replace before it swaps anything.
+func (g RootGraveyard) Check() error { return g.checkDir() }
+
+// devOf is the st_dev seam: a test stands in for a graveyard on another mount.
+var devOf = func(fi fs.FileInfo) uint64 {
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+		return uint64(st.Dev)
+	}
+	return 0
+}
+
+// afterGraveLstat is the check-then-use seam: a test swaps the graveyard for a link right here.
+var afterGraveLstat func()
+
+// openHeld verifies the graveyard and returns it OPENED, so every removal that follows goes through
+// the verified directory itself and not through a path an attacker can re-point after the check.
+// The path is Lstat'd, opened, and the opened directory must be the one Lstat saw (same dev/ino),
+// owned by this process. A missing graveyard returns an error satisfying fs.ErrNotExist.
+// The caller closes the returned root.
+func (g RootGraveyard) openHeld() (*os.Root, error) {
+	if err := g.checkDir(); err != nil {
+		return nil, err
+	}
+	want, err := g.root.Lstat(g.dir)
+	if err != nil {
+		return nil, err
+	}
+	if afterGraveLstat != nil {
+		afterGraveLstat()
+	}
+	if !want.IsDir() || want.Mode()&fs.ModeSymlink != 0 {
+		return nil, fmt.Errorf("%w: %s", ErrForeignGraveyard, g.dir)
+	}
+	if st, ok := want.Sys().(*syscall.Stat_t); ok && st.Uid != uint32(geteuid()) {
+		return nil, fmt.Errorf("%w: %s is owned by uid %d", ErrForeignGraveyard, g.dir, st.Uid)
+	}
+	sub, err := g.root.OpenRoot(g.dir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: %s: %v", ErrForeignGraveyard, g.dir, err)
+	}
+	got, err := sub.Stat(".")
+	if err != nil || !os.SameFile(want, got) {
+		_ = sub.Close()
+		return nil, fmt.Errorf("%w: %s changed while it was being opened", ErrForeignGraveyard, g.dir)
+	}
+	return sub, nil
+}
 
 // tmpSidecarName reports whether name is rootWriteFileAtomic's temp for a sidecar:
 // <validid>.json.<8 hex>.tmp.
@@ -202,24 +274,25 @@ func ownedTopEntry(e fs.DirEntry) bool {
 }
 
 // ownedTopDir lists the graveyard's top level, only what ownedTopEntry accepts.
-func (g RootGraveyard) ownedTopDir() ([]fs.DirEntry, error) {
-	ents, err := fs.ReadDir(g.root.FS(), g.dir)
+func (g RootGraveyard) ownedTopDir() ([]fs.DirEntry, error) { return ownedTopOf(g.root, g.dir) }
+
+// ownedTopOf lists dir under r, only what ownedTopEntry accepts.
+func ownedTopOf(r *os.Root, dir string) ([]fs.DirEntry, error) {
+	ents, err := fs.ReadDir(r.FS(), dir)
 	if err != nil {
 		return nil, err
 	}
 	return slices.DeleteFunc(ents, func(e fs.DirEntry) bool { return !ownedTopEntry(e) }), nil
 }
 
-// ownedGraveFS is rootGraveFS whose listing of the graveyard's top level is filtered to the
-// entries this graveyard mints, so the shared retention core only ever sees our buckets.
-type ownedGraveFS struct {
-	rootGraveFS
-	g RootGraveyard
-}
+// ownedGraveFS is rootGraveFS over the HELD graveyard directory (its top level is "."), whose
+// listing of the top level is filtered to the entries this graveyard mints, so the shared
+// retention core only ever sees our buckets and removes them through the verified directory.
+type ownedGraveFS struct{ rootGraveFS }
 
 func (o ownedGraveFS) ReadDir(name string) ([]fs.DirEntry, error) {
-	if name == o.g.dir {
-		return o.g.ownedTopDir()
+	if name == "." {
+		return ownedTopOf(o.r, ".")
 	}
 	return o.rootGraveFS.ReadDir(name)
 }
@@ -250,8 +323,16 @@ func (g RootGraveyard) Discard(e RootEntry) error {
 	if !validBucketID(e.ID) {
 		return ErrInvalidEntryID
 	}
-	err := g.root.RemoveAll(path.Join(g.dir, e.ID))
-	if serr := g.root.Remove(g.sidecarPath(e.ID)); serr != nil && !errors.Is(serr, fs.ErrNotExist) {
+	held, err := g.openHeld()
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer held.Close()
+	err = held.RemoveAll(e.ID)
+	if serr := held.Remove(e.ID + rootGraveMetaSuffix); serr != nil && !errors.Is(serr, fs.ErrNotExist) {
 		err = errors.Join(err, serr)
 	}
 	return err
@@ -295,23 +376,30 @@ func (g RootGraveyard) Purge(id string) (PurgeResult, error) {
 	if !validBucketID(id) {
 		return PurgeResult{}, ErrInvalidEntryID
 	}
-	if err := g.checkDir(); err != nil {
+	held, err := g.openHeld()
+	if errors.Is(err, fs.ErrNotExist) {
+		return PurgeResult{}, nil
+	}
+	if err != nil {
 		return PurgeResult{}, err
 	}
-	return g.purgeBucket(id)
+	defer held.Close()
+	return purgeBucket(held, id)
 }
 
 // PurgeAll empties the graveyard: every bucket, sidecar and stray temp file. Same guarantees as
 // Purge. A missing graveyard is a zero result.
 func (g RootGraveyard) PurgeAll() (PurgeResult, error) {
-	if err := g.checkDir(); err != nil {
+	held, err := g.openHeld()
+	if errors.Is(err, fs.ErrNotExist) {
+		return PurgeResult{}, nil
+	}
+	if err != nil {
 		return PurgeResult{}, err
 	}
-	ents, err := g.ownedTopDir()
+	defer held.Close()
+	ents, err := ownedTopOf(held, ".")
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return PurgeResult{}, nil
-		}
 		return PurgeResult{}, err
 	}
 	var total PurgeResult
@@ -319,12 +407,12 @@ func (g RootGraveyard) PurgeAll() (PurgeResult, error) {
 	for _, e := range ents {
 		name := e.Name()
 		if !e.IsDir() {
-			if rerr := g.root.Remove(path.Join(g.dir, name)); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
+			if rerr := held.Remove(name); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
 				errs = errors.Join(errs, rerr)
 			}
 			continue
 		}
-		res, perr := g.purgeBucket(name)
+		res, perr := purgeBucket(held, name)
 		total.Buckets += res.Buckets
 		total.Entries += res.Entries
 		total.Bytes += res.Bytes
@@ -334,22 +422,22 @@ func (g RootGraveyard) PurgeAll() (PurgeResult, error) {
 	return total, errs
 }
 
-// purgeBucket unlinks <dir>/<id> and its sidecar. id is one path component: either validated by
-// Purge or read from the directory by PurgeAll.
-func (g RootGraveyard) purgeBucket(id string) (PurgeResult, error) {
-	bucket := path.Join(g.dir, id)
+// purgeBucket unlinks <id> and its sidecar inside the HELD graveyard directory. id is one path
+// component: either validated by Purge or read from the directory by PurgeAll.
+func purgeBucket(held *os.Root, id string) (PurgeResult, error) {
+	bucket := id
 	var res PurgeResult
-	top, err := g.root.Lstat(bucket)
+	top, err := held.Lstat(bucket)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		// Already purged or swept; a stray sidecar still goes.
 	case err != nil:
 		return res, fmt.Errorf("purge %s: %w", id, err)
 	case top.IsDir():
-		res.Entries, res.Bytes, res.Partial = measure(g.root, bucket, top, 0)
-		if rerr := g.root.RemoveAll(bucket); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
+		res.Entries, res.Bytes, res.Partial = measure(held, bucket, top, 0)
+		if rerr := held.RemoveAll(bucket); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
 			// Report what actually went: the difference to what is left.
-			left, leftBytes, _ := measure(g.root, bucket, top, 0)
+			left, leftBytes, _ := measure(held, bucket, top, 0)
 			res.Entries -= min(res.Entries, left)
 			res.Bytes -= min(res.Bytes, leftBytes)
 			res.Partial = true
@@ -358,12 +446,12 @@ func (g RootGraveyard) purgeBucket(id string) (PurgeResult, error) {
 		res.Buckets = 1
 	default:
 		// A symlink or a plain file where a bucket belongs: unlink the name, never the target.
-		if rerr := g.root.Remove(bucket); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
+		if rerr := held.Remove(bucket); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
 			return res, fmt.Errorf("purge %s: %w", id, rerr)
 		}
 		res.Buckets = 1
 	}
-	if serr := g.root.Remove(g.sidecarPath(id)); serr != nil && !errors.Is(serr, fs.ErrNotExist) {
+	if serr := held.Remove(id + rootGraveMetaSuffix); serr != nil && !errors.Is(serr, fs.ErrNotExist) {
 		return res, fmt.Errorf("purge %s: sidecar: %w", id, serr)
 	}
 	return res, nil
@@ -544,19 +632,25 @@ func (g RootGraveyard) Sweep(keepDays int, now time.Time) (int, error) {
 	if keepDays <= 0 {
 		return 0, nil
 	}
+	held, err := g.openHeld()
+	if errors.Is(err, fs.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	defer held.Close()
 	cutoff := now.UTC().Add(-time.Duration(keepDays) * 24 * time.Hour)
-	n, err := sweepStamped(ownedGraveFS{rootGraveFS{g.root}, g}, g.dir, cutoff, nil)
-	return n, errors.Join(err, g.sweepOrphanSidecars(now))
+	n, err := sweepStamped(ownedGraveFS{rootGraveFS{held}}, ".", cutoff, nil)
+	return n, errors.Join(err, sweepOrphanSidecars(held, now))
 }
 
 // sweepOrphanSidecars removes <id>.json (and stray .tmp) files whose bucket no
-// longer exists and that are old enough not to belong to a Bury in flight.
-func (g RootGraveyard) sweepOrphanSidecars(now time.Time) error {
-	ents, err := g.ownedTopDir()
+// longer exists and that are old enough not to belong to a Bury in flight. held is the verified
+// graveyard directory.
+func sweepOrphanSidecars(held *os.Root, now time.Time) error {
+	ents, err := ownedTopOf(held, ".")
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil
-		}
 		return err
 	}
 	var errs error
@@ -575,7 +669,7 @@ func (g RootGraveyard) sweepOrphanSidecars(now time.Time) error {
 		// A sidecar whose bucket exists is live; a .tmp is a crashed atomic write
 		// whatever its bucket does.
 		if isMeta {
-			if _, serr := g.root.Lstat(path.Join(g.dir, id)); serr == nil {
+			if _, serr := held.Lstat(id); serr == nil {
 				continue
 			}
 		}
@@ -583,7 +677,7 @@ func (g RootGraveyard) sweepOrphanSidecars(now time.Time) error {
 		if ierr != nil || now.Sub(info.ModTime()) < orphanSidecarGrace {
 			continue
 		}
-		if rerr := g.root.Remove(path.Join(g.dir, name)); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
+		if rerr := held.Remove(name); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
 			errs = errors.Join(errs, rerr)
 		}
 	}
@@ -685,15 +779,27 @@ func (g RootGraveyard) SweepBounded(keepDays int, maxBytes int64, now time.Time)
 		total += b.size
 		live = append(live, b)
 	}
+	var held *os.Root
+	if maxBytes > 0 && total > maxBytes && len(live) > 0 {
+		var herr error
+		if held, herr = g.openHeld(); herr != nil {
+			if errors.Is(herr, fs.ErrNotExist) {
+				herr = nil
+			}
+			rep.Bytes = total
+			return rep, errors.Join(err, herr)
+		}
+		defer held.Close()
+	}
 	for _, b := range live {
 		if maxBytes <= 0 || total <= maxBytes {
 			break
 		}
-		if rmErr := g.root.RemoveAll(path.Join(g.dir, b.id)); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
+		if rmErr := held.RemoveAll(b.id); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
 			err = errors.Join(err, rmErr)
 			continue
 		}
-		if serr := g.root.Remove(g.sidecarPath(b.id)); serr != nil && !errors.Is(serr, fs.ErrNotExist) {
+		if serr := held.Remove(b.id + rootGraveMetaSuffix); serr != nil && !errors.Is(serr, fs.ErrNotExist) {
 			err = errors.Join(err, serr)
 		}
 		total -= b.size
