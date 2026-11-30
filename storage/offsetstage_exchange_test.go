@@ -164,6 +164,41 @@ func TestReplaceRefusesWhenTheTargetChangedUnderIt(t *testing.T) {
 	}
 }
 
+// A write to the target's own inode between the precondition and the swap keeps the identity but
+// moves size and mtime, which is what the ETag judged: the swap is undone and nothing is buried.
+func TestReplaceRefusesAnInPlaceWriteBetweenPreconditionAndSwap(t *testing.T) {
+	r, dir := newTestRoot(t)
+	_ = os.WriteFile(path.Join(dir, "t.txt"), []byte("OLD"), 0o644)
+	o := withEnv(t, r, OffsetOptions{ID: "ip", OnConflict: ConflictReplace})
+	st := mustStage(t, r, "t.txt", 3, o)
+	putAll(t, st, "NEW")
+	st.crash = func(s string) error {
+		if s == "swapped" {
+			// The old file now sits at the part path; an outside writer still holds it open.
+			f, err := os.OpenFile(path.Join(dir, PartPath("t.txt", "ip")), os.O_WRONLY|os.O_APPEND, 0)
+			if err != nil {
+				return err
+			}
+			defer f.Close()
+			_, err = f.WriteString("+LATE")
+			return err
+		}
+		return nil
+	}
+	if _, err := st.Finish(); !errors.Is(err, ErrTargetChanged) {
+		t.Fatalf("Finish = %v, want ErrTargetChanged", err)
+	}
+	if got := readOrEmpty(path.Join(dir, "t.txt")); got != "OLD+LATE" {
+		t.Fatalf("target = %q, want the outside writer's file back in place", got)
+	}
+	if got := readOrEmpty(path.Join(dir, PartPath("t.txt", "ip"))); got != "NEW" {
+		t.Fatalf("part = %q, want the upload intact for a retry", got)
+	}
+	if g := graveContents(t, st, dir); len(g) != 0 {
+		t.Fatalf("graveyard = %v, want empty", g)
+	}
+}
+
 // The sweep must never remove the only copy of the old content: a swapped session whose bury
 // did not happen keeps its part path (the old file) however old the record is.
 func TestSweepKeepsASwappedSessionsOldFile(t *testing.T) {

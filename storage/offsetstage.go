@@ -760,9 +760,12 @@ func (s *OffsetStage) exchangeLocked(old fs.FileInfo) (final string, retry bool,
 	if serr != nil {
 		return "", false, fmt.Errorf("replace %s: reading the swapped-out file: %w", s.target, serr)
 	}
-	if dev, ino := devIno(got); dev != s.rec.OldDev || ino != s.rec.OldIno {
+	dev, ino := devIno(got)
+	if dev != s.rec.OldDev || ino != s.rec.OldIno || got.Size() != old.Size() || !got.ModTime().Equal(old.ModTime()) {
 		// The file we swapped out is not the one we looked at: an outside writer replaced the
-		// target in between. Swap back (still no window) and refuse; nothing of theirs is lost.
+		// target, or wrote to it in place (size or mtime moved, which is what the ETag
+		// precondition judged), in between. Swap back (still no window) and refuse; nothing of
+		// theirs is lost.
 		if berr := RenameExchange(s.root, s.part, s.target); berr != nil {
 			return "", false, fmt.Errorf("%w: %s: could not swap back: %v", ErrTargetChanged, s.target, berr)
 		}
