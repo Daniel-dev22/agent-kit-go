@@ -48,6 +48,11 @@ type UploadSession struct {
 	// the old content went. They are false/empty for a Fail or Rename publish.
 	Replaced bool   `json:"replaced,omitempty"`
 	TrashID  string `json:"trash_id,omitempty"`
+	// OldDev/OldIno are the identity of the file a Replace publish swaps out, written BEFORE the
+	// swap. After the swap that file sits at the part path until it is buried; recovery tells a
+	// swapped session (part path holds OldIno) from an unswapped one (it holds PartIno) by them.
+	OldDev uint64 `json:"old_dev,omitempty"`
+	OldIno uint64 `json:"old_ino,omitempty"`
 }
 
 // SessionDoneError is returned by OpenOffsetStage for a session that already
@@ -195,6 +200,15 @@ func (u *UploadSessions) Sweep(maxAge time.Duration, now time.Time) (int, error)
 		}
 		if age <= maxAge {
 			continue
+		}
+		if gerr == nil && s.State == SessionPublishing && s.OldIno != 0 {
+			// A replace swapped but not yet buried: the file at the part path is the ONLY copy
+			// of the old content. Never sweep it; a retried Finish buries it.
+			if fi, serr := u.root.Lstat(PartPath(s.Target, id)); serr == nil {
+				if dev, ino := devIno(fi); dev == s.OldDev && ino == s.OldIno {
+					continue
+				}
+			}
 		}
 		if gerr == nil && s.State != SessionDone {
 			if rerr := u.root.Remove(PartPath(s.Target, id)); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {

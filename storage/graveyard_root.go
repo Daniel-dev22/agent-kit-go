@@ -185,7 +185,34 @@ func (g RootGraveyard) Discard(e RootEntry) error {
 	return err
 }
 
+// NewEntryID mints a graveyard bucket id, so a caller can record where an old file will go
+// durably BEFORE it moves there (see Adopt).
+func NewEntryID() (string, error) { return newBucketID() }
+
+// Adopt moves the file at from into the graveyard under the preassigned bucket id and records it
+// as the entry for the original path orig. It is the second half of a Replace publish: the old
+// file was swapped out to from by RENAME_EXCHANGE, and orig is the path it used to live at. It
+// is idempotent: when from is already gone and the bucket exists, the earlier adoption is
+// returned. Only a regular file is adopted.
+func (g RootGraveyard) Adopt(id, from, orig string, at time.Time) (RootEntry, error) {
+	if !validUploadID(id) {
+		return RootEntry{}, fmt.Errorf("storage: adopt: invalid entry id %q", id)
+	}
+	if _, err := g.root.Lstat(from); errors.Is(err, fs.ErrNotExist) {
+		if meta, ok := g.readSidecar(id); ok {
+			return RootEntry{ID: id, Name: meta.Payload, Path: path.Join(g.dir, id, meta.Payload), Meta: meta, HasMeta: true}, nil
+		}
+	}
+	return g.buryAs(from, orig, id, at, false, true)
+}
+
 func (g RootGraveyard) bury(rel string, at time.Time, keep bool) (RootEntry, error) {
+	return g.buryAs(rel, rel, "", at, keep, false)
+}
+
+// buryAs is bury with the entry recorded for orig (the path the payload came from) and,
+// when id is not empty, a preassigned bucket id. fileOnly refuses a directory.
+func (g RootGraveyard) buryAs(rel, orig, id string, at time.Time, keep, fileOnly bool) (RootEntry, error) {
 	rel = path.Clean(rel)
 	if !fs.ValidPath(rel) || rel == "." {
 		return RootEntry{}, fmt.Errorf("storage: bury %q: invalid path", rel)
@@ -197,22 +224,25 @@ func (g RootGraveyard) bury(rel string, at time.Time, keep bool) (RootEntry, err
 	if err != nil {
 		return RootEntry{}, fmt.Errorf("bury %s: %w", rel, err)
 	}
-	if keep && !top.Mode().IsRegular() {
+	if (keep || fileOnly) && !top.Mode().IsRegular() {
 		return RootEntry{}, fmt.Errorf("storage: preserve %s: not a regular file", rel)
 	}
 	if at.IsZero() {
 		at = time.Now().UTC()
 	}
 	entries, bytes, partial := measure(g.root, rel, top, measureBudget)
-	id, err := newBucketID()
-	if err != nil {
-		return RootEntry{}, err
+	if id == "" {
+		var err error
+		if id, err = newBucketID(); err != nil {
+			return RootEntry{}, err
+		}
 	}
-	payloadName := graveStamp(at) + "__" + SanitizeName(path.Base(rel))
+	orig = path.Clean(orig)
+	payloadName := graveStamp(at) + "__" + SanitizeName(path.Base(orig))
 	bucket := path.Join(g.dir, id)
 	dst := path.Join(bucket, payloadName)
 	meta := RootEntryMeta{
-		OrigPath: rel, Name: path.Base(rel), Payload: payloadName, IsDir: top.IsDir(),
+		OrigPath: orig, Name: path.Base(orig), Payload: payloadName, IsDir: top.IsDir(),
 		Entries: entries, Bytes: bytes, Partial: partial, DeletedAt: at.UTC(),
 	}
 	raw, err := json.Marshal(meta)

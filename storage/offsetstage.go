@@ -61,6 +61,10 @@ var (
 	ErrModeMasked = errors.New("storage: process umask masked the upload mode")
 	// ErrReservedPath: the target is inside a directory the caller reserved.
 	ErrReservedPath = errors.New("storage: upload target is inside a reserved directory")
+	// ErrTargetChanged: an outside writer replaced the target between the replace's look at it
+	// and its swap (or kept doing so). Nothing was lost: the swap was undone, the session stays
+	// open. The caller answers a non-retryable "changed" refusal.
+	ErrTargetChanged = errors.New("storage: the target changed during the replace")
 )
 
 // OffsetError carries the offset the stage actually has.
@@ -124,8 +128,9 @@ type OffsetStage struct {
 	pre    func(fs.FileInfo) error
 	f      *os.File
 	closed bool
-	syncs  atomic.Int64 // fsyncs of the part, for the durability canaries
-	syncFn func() error // test seam; nil means f.Sync
+	syncs  atomic.Int64            // fsyncs of the part, for the durability canaries
+	syncFn func() error            // test seam; nil means f.Sync
+	crash  func(step string) error // kill-at-every-step test seam; nil in production
 }
 
 const maxNameBytes = 255
@@ -243,7 +248,7 @@ func OpenOffsetStage(root *os.Root, target string, size int64, opts OffsetOption
 	case rec.State == SessionDone:
 		return nil, &SessionDoneError{Final: rec.Final, Session: rec}
 	case rec.State == SessionPublishing:
-		if done, derr := publishedBefore(root, part, rec); derr != nil {
+		if done, derr := recoverPublishing(root, opts.Graveyard, part, rec); derr != nil {
 			return nil, derr
 		} else if done {
 			return nil, &SessionDoneError{Final: rec.Final, Session: rec}
@@ -525,6 +530,7 @@ func (s *OffsetStage) markPublishing(final string) error {
 
 func (s *OffsetStage) revertOpen() {
 	s.rec.State, s.rec.Final, s.rec.Replaced, s.rec.TrashID = SessionOpen, "", false, ""
+	s.rec.OldDev, s.rec.OldIno = 0, 0
 	_ = s.sess.Put(s.rec)
 }
 
@@ -582,50 +588,148 @@ func (s *OffsetStage) publishLocked() (string, error) {
 	}
 }
 
+// errCrash is the test seam's simulated process death: the step returns it and the publish
+// stops dead, with no revert and no cleanup, exactly the state a kill leaves behind.
+var errCrash = errors.New("storage: simulated crash")
+
+// replaceAttempts bounds the retry when the target appears or vanishes between the look at it
+// and the swap (an outside writer); each attempt re-runs the precondition.
+const replaceAttempts = 3
+
+// replaceLocked publishes the part over the target with the old content kept in the graveyard,
+// and never with a window in which the target is absent:
+//
+//  1. look at the target (precondition runs here, under the part lock);
+//  2. record its identity and the graveyard id durably (State publishing);
+//  3. ONE renameat2(RENAME_EXCHANGE): the target path holds the old or the new file at every
+//     instant, and the old file is now at the part path;
+//  4. check the swapped-out file is the one recorded in step 2 (otherwise an outside writer
+//     replaced the target between 1 and 3: swap back and refuse);
+//  5. move the old file into the graveyard (Adopt), where it is recoverable.
+//
+// A crash anywhere leaves the target holding old or new content and the old content at the part
+// path or in the graveyard; OpenOffsetStage finishes step 5 for a swapped session. An absent
+// target is a plain no-replace publish. A filesystem without RENAME_EXCHANGE is refused with
+// ErrExchangeUnsupported: there is deliberately no two-rename fallback.
 func (s *OffsetStage) replaceLocked() (string, error) {
-	var kept *RootEntry
-	switch fi, err := s.root.Lstat(s.target); {
-	case err == nil && !fi.Mode().IsRegular():
-		return "", fmt.Errorf("%w: %s is not a regular file", ErrConflict, s.target)
-	case err == nil:
-		if s.pre != nil {
-			if perr := s.pre(fi); perr != nil {
-				return "", perr
+	for attempt := 0; attempt < replaceAttempts; attempt++ {
+		fi, err := s.root.Lstat(s.target)
+		switch {
+		case err == nil && !fi.Mode().IsRegular():
+			return "", fmt.Errorf("%w: %s is not a regular file", ErrConflict, s.target)
+		case err == nil:
+			if s.pre != nil {
+				if perr := s.pre(fi); perr != nil {
+					return "", perr
+				}
 			}
-		}
-		e, perr := s.grave.Preserve(s.target, time.Time{})
-		if perr != nil {
-			return "", fmt.Errorf("replace %s: keeping the old file: %w", s.target, perr)
-		}
-		kept = &e
-	case !errors.Is(err, fs.ErrNotExist):
-		return "", err
-	default:
-		if s.pre != nil {
-			if perr := s.pre(nil); perr != nil {
-				return "", perr
+			final, retry, perr := s.exchangeLocked(fi)
+			if !retry {
+				return final, perr
 			}
+		case errors.Is(err, fs.ErrNotExist):
+			if s.pre != nil {
+				if perr := s.pre(nil); perr != nil {
+					return "", perr
+				}
+			}
+			if err := s.markPublishing(s.target); err != nil {
+				return "", err
+			}
+			rerr := RenameNoReplace(s.root, s.part, s.target)
+			if rerr == nil {
+				return s.target, nil
+			}
+			s.revertOpen()
+			if !errors.Is(rerr, fs.ErrExist) {
+				return "", rerr
+			}
+			// Someone created the target after we looked: look again.
+		default:
+			return "", err
 		}
 	}
-	if kept != nil {
-		s.rec.Replaced, s.rec.TrashID = true, kept.ID
-	}
-	if err := s.markPublishing(s.target); err != nil {
-		s.discard(kept)
-		return "", err
-	}
-	if err := s.root.Rename(s.part, s.target); err != nil {
-		s.revertOpen()
-		s.discard(kept)
-		return "", err
-	}
-	return s.target, nil
+	return "", fmt.Errorf("%w: %s kept changing under the replace", ErrTargetChanged, s.target)
 }
 
-func (s *OffsetStage) discard(e *RootEntry) {
-	if e != nil {
-		_ = s.grave.Discard(*e)
+// exchangeLocked is steps 2 to 5 for an existing regular target. retry is true when the target
+// vanished before the swap (nothing was changed); the caller looks again.
+func (s *OffsetStage) exchangeLocked(old fs.FileInfo) (final string, retry bool, err error) {
+	id, err := NewEntryID()
+	if err != nil {
+		return "", false, err
 	}
+	s.rec.Replaced, s.rec.TrashID = true, id
+	s.rec.OldDev, s.rec.OldIno = devIno(old)
+	if err := s.markPublishing(s.target); err != nil {
+		s.revertOpen()
+		return "", false, err
+	}
+	if err := s.crashAt("marked"); err != nil {
+		return "", false, err
+	}
+	if err := RenameExchange(s.root, s.part, s.target); err != nil {
+		s.revertOpen()
+		if errors.Is(err, fs.ErrNotExist) {
+			return "", true, nil
+		}
+		return "", false, err
+	}
+	if err := s.crashAt("swapped"); err != nil {
+		return "", false, err
+	}
+	got, serr := s.root.Lstat(s.part)
+	if serr != nil {
+		return "", false, fmt.Errorf("replace %s: reading the swapped-out file: %w", s.target, serr)
+	}
+	if dev, ino := devIno(got); dev != s.rec.OldDev || ino != s.rec.OldIno {
+		// The file we swapped out is not the one we looked at: an outside writer replaced the
+		// target in between. Swap back (still no window) and refuse; nothing of theirs is lost.
+		if berr := RenameExchange(s.root, s.part, s.target); berr != nil {
+			return "", false, fmt.Errorf("%w: %s: could not swap back: %v", ErrTargetChanged, s.target, berr)
+		}
+		s.revertOpen()
+		return "", false, fmt.Errorf("%w: %s", ErrTargetChanged, s.target)
+	}
+	if err := s.crashAt("verified"); err != nil {
+		return "", false, err
+	}
+	// From here the publish has happened. A failure to bury leaves the session in publishing with
+	// the old file at the part path; a retried Finish finishes the bury (see recoverPublishing).
+	if _, err := s.grave.Adopt(id, s.part, s.target, time.Time{}); err != nil {
+		return "", false, fmt.Errorf("replace %s: keeping the old file: %w", s.target, err)
+	}
+	return s.target, false, nil
+}
+
+// crashAt is the kill-at-every-step test seam; nil in production.
+func (s *OffsetStage) crashAt(step string) error {
+	if s.crash == nil {
+		return nil
+	}
+	return s.crash(step)
+}
+
+// recoverPublishing decides a session left in "publishing" by a crash or a lost response. For a
+// Replace publish the part path tells swapped from unswapped by identity: the old file there
+// means the swap happened and only the bury is left (finished here); the part's own identity
+// there means nothing happened yet and Finish simply runs again.
+func recoverPublishing(root *os.Root, grave *RootGraveyard, part string, rec UploadSession) (bool, error) {
+	if rec.OldIno != 0 {
+		if fi, err := root.Lstat(part); err == nil {
+			dev, ino := devIno(fi)
+			if dev == rec.OldDev && ino == rec.OldIno {
+				if grave == nil {
+					return false, errors.New("storage: a replace publish needs a graveyard to finish")
+				}
+				if _, err := grave.Adopt(rec.TrashID, part, rec.Target, time.Time{}); err != nil {
+					return false, fmt.Errorf("finishing the replace of %s: %w", rec.Target, err)
+				}
+				return true, nil
+			}
+		}
+	}
+	return publishedBefore(root, part, rec)
 }
 
 // Abort discards the session: removes the part and the record. It refuses

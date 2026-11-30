@@ -25,10 +25,21 @@ var ErrNoReplaceUnsupported = errors.New("storage: filesystem has no renameat2 R
 // directory fds with single path components only, so nothing can be swapped
 // between the open and the rename.
 func RenameNoReplace(root *os.Root, oldrel, newrel string) error {
-	return renameAt2(root, oldrel, newrel, unix.RENAME_NOREPLACE)
+	return renameAt2(root, oldrel, newrel, unix.RENAME_NOREPLACE, ErrNoReplaceUnsupported)
 }
 
-func renameAt2(root *os.Root, oldrel, newrel string, flags uint) error {
+// ErrExchangeUnsupported: the filesystem does not implement renameat2(RENAME_EXCHANGE). There is
+// deliberately no fallback to two renames, which leaves a window with the target absent.
+var ErrExchangeUnsupported = errors.New("storage: filesystem has no renameat2 RENAME_EXCHANGE")
+
+// RenameExchange atomically swaps two existing paths inside root: at every instant each name
+// holds one of the two files, never nothing. It fails with fs.ErrNotExist when either is absent.
+// Same directory-fd discipline as RenameNoReplace.
+func RenameExchange(root *os.Root, a, b string) error {
+	return renameAt2(root, a, b, unix.RENAME_EXCHANGE, ErrExchangeUnsupported)
+}
+
+func renameAt2(root *os.Root, oldrel, newrel string, flags uint, unsupported error) error {
 	if root == nil {
 		return errors.New("storage: rename requires a root")
 	}
@@ -63,9 +74,9 @@ func renameAt2(root *os.Root, oldrel, newrel string, flags uint) error {
 	case rerr == nil:
 		return nil
 	case errors.Is(rerr, syscall.ENOSYS), errors.Is(rerr, syscall.ENOTSUP):
-		return fmt.Errorf("rename %s -> %s: %w (%v)", oldrel, newrel, ErrNoReplaceUnsupported, rerr)
+		return fmt.Errorf("rename %s -> %s: %w (%v)", oldrel, newrel, unsupported, rerr)
 	case errors.Is(rerr, syscall.EINVAL) && !flagSupported(od, flags):
-		return fmt.Errorf("rename %s -> %s: %w (%v)", oldrel, newrel, ErrNoReplaceUnsupported, rerr)
+		return fmt.Errorf("rename %s -> %s: %w (%v)", oldrel, newrel, unsupported, rerr)
 	default:
 		// Includes EINVAL on a filesystem that does support the flag: the arguments are
 		// invalid, e.g. a directory moved into its own subtree.
