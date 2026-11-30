@@ -163,6 +163,67 @@ func MeasureTree(root *os.Root, rel string, top fs.FileInfo, budget int64) (entr
 
 func (g RootGraveyard) sidecarPath(id string) string { return path.Join(g.dir, id+rootGraveMetaSuffix) }
 
+// checkDir is the one entry guard every operation runs first: the graveyard path must be absent
+// or a real directory this process owns (ErrForeignGraveyard otherwise), so a link or a foreign
+// folder planted at the name can never redirect a burial or a purge.
+func (g RootGraveyard) checkDir() error { return checkOwnedDir(g.root, g.dir) }
+
+// tmpSidecarName reports whether name is rootWriteFileAtomic's temp for a sidecar:
+// <validid>.json.<8 hex>.tmp.
+func tmpSidecarName(name string) bool {
+	id, rest, ok := strings.Cut(name, rootGraveMetaSuffix+".")
+	if !ok || !validBucketID(id) {
+		return false
+	}
+	h, ok := strings.CutSuffix(rest, ".tmp")
+	if !ok || len(h) != 8 {
+		return false
+	}
+	for i := 0; i < len(h); i++ {
+		if c := h[i]; !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// ownedTopEntry reports whether a top-level graveyard entry is something this graveyard mints: a
+// bucket directory named by a bucket id, its sidecar, or the sidecar's temp. A real folder that
+// merely has the graveyard's name holds other things, and they are never ours to touch.
+func ownedTopEntry(e fs.DirEntry) bool {
+	name := e.Name()
+	if id, ok := strings.CutSuffix(name, rootGraveMetaSuffix); ok {
+		return !e.IsDir() && validBucketID(id)
+	}
+	if tmpSidecarName(name) {
+		return !e.IsDir()
+	}
+	return validBucketID(name)
+}
+
+// ownedTopDir lists the graveyard's top level, only what ownedTopEntry accepts.
+func (g RootGraveyard) ownedTopDir() ([]fs.DirEntry, error) {
+	ents, err := fs.ReadDir(g.root.FS(), g.dir)
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(ents, func(e fs.DirEntry) bool { return !ownedTopEntry(e) }), nil
+}
+
+// ownedGraveFS is rootGraveFS whose listing of the graveyard's top level is filtered to the
+// entries this graveyard mints, so the shared retention core only ever sees our buckets.
+type ownedGraveFS struct {
+	rootGraveFS
+	g RootGraveyard
+}
+
+func (o ownedGraveFS) ReadDir(name string) ([]fs.DirEntry, error) {
+	if name == o.g.dir {
+		return o.g.ownedTopDir()
+	}
+	return o.rootGraveFS.ReadDir(name)
+}
+
 // Bury moves rel (a file or a whole directory) into the graveyard and returns
 // the entry. A missing rel is an error satisfying errors.Is(err, fs.ErrNotExist)
 // (unlike the legacy Graveyard, a user-initiated delete must say so). A
@@ -183,6 +244,12 @@ func (g RootGraveyard) Preserve(rel string, at time.Time) (RootEntry, error) {
 // Discard removes an entry's payload and sidecar (undoing a Preserve whose
 // replacement failed).
 func (g RootGraveyard) Discard(e RootEntry) error {
+	if err := g.checkDir(); err != nil {
+		return err
+	}
+	if !validBucketID(e.ID) {
+		return ErrInvalidEntryID
+	}
 	err := g.root.RemoveAll(path.Join(g.dir, e.ID))
 	if serr := g.root.Remove(g.sidecarPath(e.ID)); serr != nil && !errors.Is(serr, fs.ErrNotExist) {
 		err = errors.Join(err, serr)
@@ -228,13 +295,19 @@ func (g RootGraveyard) Purge(id string) (PurgeResult, error) {
 	if !validBucketID(id) {
 		return PurgeResult{}, ErrInvalidEntryID
 	}
+	if err := g.checkDir(); err != nil {
+		return PurgeResult{}, err
+	}
 	return g.purgeBucket(id)
 }
 
 // PurgeAll empties the graveyard: every bucket, sidecar and stray temp file. Same guarantees as
 // Purge. A missing graveyard is a zero result.
 func (g RootGraveyard) PurgeAll() (PurgeResult, error) {
-	ents, err := fs.ReadDir(g.root.FS(), g.dir)
+	if err := g.checkDir(); err != nil {
+		return PurgeResult{}, err
+	}
+	ents, err := g.ownedTopDir()
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return PurgeResult{}, nil
@@ -245,7 +318,7 @@ func (g RootGraveyard) PurgeAll() (PurgeResult, error) {
 	var errs error
 	for _, e := range ents {
 		name := e.Name()
-		if strings.HasSuffix(name, rootGraveMetaSuffix) || !e.IsDir() {
+		if !e.IsDir() {
 			if rerr := g.root.Remove(path.Join(g.dir, name)); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
 				errs = errors.Join(errs, rerr)
 			}
@@ -306,8 +379,11 @@ func NewEntryID() (string, error) { return newBucketID() }
 // is idempotent: when from is already gone and the bucket exists, the earlier adoption is
 // returned. Only a regular file is adopted.
 func (g RootGraveyard) Adopt(id, from, orig string, at time.Time) (RootEntry, error) {
-	if !validUploadID(id) {
+	if !validBucketID(id) {
 		return RootEntry{}, fmt.Errorf("storage: adopt: invalid entry id %q", id)
+	}
+	if err := g.checkDir(); err != nil {
+		return RootEntry{}, err
 	}
 	if _, err := g.root.Lstat(from); errors.Is(err, fs.ErrNotExist) {
 		if meta, ok := g.readSidecar(id); ok {
@@ -324,6 +400,9 @@ func (g RootGraveyard) bury(rel string, at time.Time, keep bool) (RootEntry, err
 // buryAs is bury with the entry recorded for orig (the path the payload came from) and,
 // when id is not empty, a preassigned bucket id. fileOnly refuses a directory.
 func (g RootGraveyard) buryAs(rel, orig, id string, at time.Time, keep, fileOnly bool) (RootEntry, error) {
+	if err := g.checkDir(); err != nil {
+		return RootEntry{}, err
+	}
 	rel = path.Clean(rel)
 	if !fs.ValidPath(rel) || rel == "." {
 		return RootEntry{}, fmt.Errorf("storage: bury %q: invalid path", rel)
@@ -363,6 +442,10 @@ func (g RootGraveyard) buryAs(rel, orig, id string, at time.Time, keep, fileOnly
 	if err := g.root.MkdirAll(bucket, 0o700); err != nil {
 		return RootEntry{}, fmt.Errorf("bury %s: %w", rel, err)
 	}
+	// MkdirAll follows a link that was planted after the first check: look again before writing.
+	if err := g.checkDir(); err != nil {
+		return RootEntry{}, err
+	}
 	rootSyncDir(g.root, g.dir)
 	if err := rootWriteFileAtomic(g.root, g.sidecarPath(id), raw, 0o600); err != nil {
 		_ = g.root.RemoveAll(bucket)
@@ -395,7 +478,7 @@ func (g RootGraveyard) buryAs(rel, orig, id string, at time.Time, keep, fileOnly
 // burial itself (a replace adopts the old file inside the kit) needs to account for it. ok is
 // false for an id that is not a bucket id, a missing sidecar or an unreadable one.
 func (g RootGraveyard) EntryMeta(id string) (RootEntryMeta, bool) {
-	if !validBucketID(id) {
+	if !validBucketID(id) || g.checkDir() != nil {
 		return RootEntryMeta{}, false
 	}
 	return g.readSidecar(id)
@@ -414,8 +497,11 @@ func (g RootGraveyard) readSidecar(id string) (RootEntryMeta, bool) {
 // empty list. A sidecar that is missing, unreadable, or describes another
 // payload degrades that entry to HasMeta=false; it never fails the listing.
 func (g RootGraveyard) List() ([]RootEntry, error) {
+	if err := g.checkDir(); err != nil {
+		return nil, err
+	}
 	fsys := g.root.FS()
-	buckets, err := fs.ReadDir(fsys, g.dir)
+	buckets, err := g.ownedTopDir()
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, nil
@@ -452,18 +538,21 @@ func (g RootGraveyard) List() ([]RootEntry, error) {
 // buried directory goes with RemoveAll), then sidecars whose bucket is gone.
 // The count is of payloads. keepDays <= 0 is a no-op.
 func (g RootGraveyard) Sweep(keepDays int, now time.Time) (int, error) {
+	if err := g.checkDir(); err != nil {
+		return 0, err
+	}
 	if keepDays <= 0 {
 		return 0, nil
 	}
 	cutoff := now.UTC().Add(-time.Duration(keepDays) * 24 * time.Hour)
-	n, err := sweepStamped(rootGraveFS{g.root}, g.dir, cutoff, nil)
+	n, err := sweepStamped(ownedGraveFS{rootGraveFS{g.root}, g}, g.dir, cutoff, nil)
 	return n, errors.Join(err, g.sweepOrphanSidecars(now))
 }
 
 // sweepOrphanSidecars removes <id>.json (and stray .tmp) files whose bucket no
 // longer exists and that are old enough not to belong to a Bury in flight.
 func (g RootGraveyard) sweepOrphanSidecars(now time.Time) error {
-	ents, err := fs.ReadDir(g.root.FS(), g.dir)
+	ents, err := g.ownedTopDir()
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
@@ -477,8 +566,9 @@ func (g RootGraveyard) sweepOrphanSidecars(now time.Time) error {
 			continue
 		}
 		id, isMeta := strings.CutSuffix(name, rootGraveMetaSuffix)
-		// <id>.json.<8 hex>.tmp is rootWriteFileAtomic's unique temp.
-		isTmp := strings.HasSuffix(name, ".tmp") && strings.Contains(name, rootGraveMetaSuffix+".")
+		// <validid>.json.<8 hex>.tmp is rootWriteFileAtomic's unique temp; ownedTopDir already
+		// dropped every name that is neither it nor a <validid>.json.
+		isTmp := tmpSidecarName(name)
 		if !isMeta && !isTmp {
 			continue
 		}

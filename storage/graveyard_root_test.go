@@ -227,15 +227,16 @@ func TestRootGraveyardSweepRemovesBuriedDirectoryAndSidecar(t *testing.T) {
 func TestRootGraveyardToleratesOrphansBothWays(t *testing.T) {
 	g, _, dir := newRootGrave(t)
 	old := graveStamp(graveT0)
+	orphanID, noMetaID, badMetaID := strings.Repeat("1", 32), strings.Repeat("2", 32), strings.Repeat("3", 32)
 	writeTree(t, dir, map[string]string{
-		".graveyard/orphan.json":                    `{"orig_path":"gone.txt"}`,
-		".graveyard/nometa/" + old + "__legacy.txt": "payload",
-		".graveyard/badmeta/" + old + "__bad.txt":   "payload",
-		".graveyard/badmeta.json":                   "{not json",
+		".graveyard/" + orphanID + ".json":                    `{"orig_path":"gone.txt"}`,
+		".graveyard/" + noMetaID + "/" + old + "__legacy.txt": "payload",
+		".graveyard/" + badMetaID + "/" + old + "__bad.txt":   "payload",
+		".graveyard/" + badMetaID + ".json":                   "{not json",
 	})
 	sweepNow := graveT0.Add(140 * 24 * time.Hour) // the sweep's clock, not the wall clock
 	past := sweepNow.Add(-2 * time.Hour)
-	if err := os.Chtimes(filepath.Join(dir, ".graveyard/orphan.json"), past, past); err != nil {
+	if err := os.Chtimes(filepath.Join(dir, ".graveyard/"+orphanID+".json"), past, past); err != nil {
 		t.Fatal(err)
 	}
 	list, err := g.List()
@@ -251,7 +252,7 @@ func TestRootGraveyardToleratesOrphansBothWays(t *testing.T) {
 	if err != nil || n != 2 {
 		t.Fatalf("Sweep = (%d, %v), want (2, nil): an orphan sidecar must not count", n, err)
 	}
-	if _, err := os.Stat(filepath.Join(dir, ".graveyard/orphan.json")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(dir, ".graveyard/"+orphanID+".json")); !os.IsNotExist(err) {
 		t.Fatalf("old orphan sidecar survived: %v", err)
 	}
 }
@@ -412,8 +413,8 @@ func TestRootGraveyardSweepBoundedLegacyMultiPayloadBucket(t *testing.T) {
 	g, _, dir := newRootGrave(t)
 	s1, s2 := graveStamp(graveT0), graveStamp(graveT0.Add(time.Minute))
 	writeTree(t, dir, map[string]string{
-		".graveyard/lg/" + s1 + "__x": strings.Repeat("x", 100),
-		".graveyard/lg/" + s2 + "__y": strings.Repeat("y", 100),
+		".graveyard/" + strings.Repeat("4", 32) + "/" + s1 + "__x": strings.Repeat("x", 100),
+		".graveyard/" + strings.Repeat("4", 32) + "/" + s2 + "__y": strings.Repeat("y", 100),
 	})
 	buryN(t, g, dir, "z", 100, graveT0.Add(time.Hour))
 	rep, err := g.SweepBounded(30, 250, graveT0.Add(2*time.Hour))

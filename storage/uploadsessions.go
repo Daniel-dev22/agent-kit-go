@@ -104,6 +104,10 @@ const (
 	DoneRetention = time.Hour
 )
 
+// checkDir refuses a record directory that is a link, a plain file or owned by another uid
+// (ErrForeignGraveyard); an absent one is fine.
+func (u *UploadSessions) checkDir() error { return checkOwnedDir(u.root, u.dir) }
+
 func (u *UploadSessions) recordPath(id string) string { return path.Join(u.dir, id+openSuffix) }
 func (u *UploadSessions) donePath(id string) string   { return path.Join(u.dir, id+doneSuffix) }
 
@@ -112,6 +116,9 @@ func (u *UploadSessions) donePath(id string) string   { return path.Join(u.dir, 
 func (u *UploadSessions) Get(id string) (UploadSession, error) {
 	if !validUploadID(id) {
 		return UploadSession{}, fmt.Errorf("storage: invalid upload id %q", id)
+	}
+	if err := u.checkDir(); err != nil {
+		return UploadSession{}, err
 	}
 	raw, err := fs.ReadFile(u.root.FS(), u.donePath(id))
 	if errors.Is(err, fs.ErrNotExist) {
@@ -139,7 +146,13 @@ func (u *UploadSessions) Put(s UploadSession) error {
 	if err != nil {
 		return err
 	}
+	if err := u.checkDir(); err != nil {
+		return err
+	}
 	if err := u.root.MkdirAll(u.dir, 0o700); err != nil {
+		return err
+	}
+	if err := u.checkDir(); err != nil {
 		return err
 	}
 	if s.State == SessionDone {
@@ -165,6 +178,9 @@ func (u *UploadSessions) Put(s UploadSession) error {
 // sessions. Finished (.done) records are retained only for idempotent retries
 // and never count, so a long run of completed uploads cannot fill the cap.
 func (u *UploadSessions) Count() (int, error) {
+	if err := u.checkDir(); err != nil {
+		return 0, err
+	}
 	ents, err := fs.ReadDir(u.root.FS(), u.dir)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -185,6 +201,9 @@ func (u *UploadSessions) Count() (int, error) {
 func (u *UploadSessions) Delete(id string) error {
 	if !validUploadID(id) {
 		return fmt.Errorf("storage: invalid upload id %q", id)
+	}
+	if err := u.checkDir(); err != nil {
+		return err
 	}
 	var errs error
 	for _, p := range []string{u.recordPath(id), u.donePath(id)} {
@@ -307,6 +326,9 @@ func (u *UploadSessions) AbortSession(id string) error {
 // read is judged by its file's mtime and removed without a part (its target is
 // unknown). Finished records follow DoneRetention instead.
 func (u *UploadSessions) Sweep(maxAge time.Duration, now time.Time) (int, error) {
+	if err := u.checkDir(); err != nil {
+		return 0, err
+	}
 	if maxAge <= 0 {
 		return 0, nil
 	}

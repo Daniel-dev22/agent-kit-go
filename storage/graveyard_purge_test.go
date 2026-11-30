@@ -167,8 +167,8 @@ func TestRootGraveyardPurgeAllEmptiesTheGraveyard(t *testing.T) {
 	mustBury(t, g, "d", graveT0.Add(time.Hour))
 	// A hand-placed bucket and a crashed atomic write go too.
 	writeTree(t, dir, map[string]string{
-		DefaultRootGraveyardDir + "/legacy/" + graveStamp(graveT0) + "__x": "123456",
-		DefaultRootGraveyardDir + "/z.json.0badc0de.tmp":                    "junk",
+		DefaultRootGraveyardDir + "/" + strings.Repeat("ab", 16) + "/" + graveStamp(graveT0) + "__x": "123456",
+		DefaultRootGraveyardDir + "/" + strings.Repeat("cd", 16) + ".json.0badc0de.tmp":              "junk",
 	})
 	res, err := g.PurgeAll()
 	if err != nil || res.Buckets != 3 || res.Bytes != 11 || res.Partial {
