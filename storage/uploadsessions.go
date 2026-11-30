@@ -87,14 +87,29 @@ func NewUploadSessions(root *os.Root, dir string) (*UploadSessions, error) {
 // Dir is the record directory relative to the root.
 func (u *UploadSessions) Dir() string { return u.dir }
 
-func (u *UploadSessions) recordPath(id string) string { return path.Join(u.dir, id+".json") }
+// Open records live in <id>.json; a finished one is moved to <id>.done, so the
+// open-session cap counts directory entries by suffix and never reads a record.
+const (
+	openSuffix = ".json"
+	doneSuffix = ".done"
+	// DoneRetention bounds how long a finished record is kept for idempotent
+	// retries of the final request; it is far shorter than the open-session TTL.
+	DoneRetention = time.Hour
+)
 
-// Get returns the record, or ErrSessionNotFound.
+func (u *UploadSessions) recordPath(id string) string { return path.Join(u.dir, id+openSuffix) }
+func (u *UploadSessions) donePath(id string) string   { return path.Join(u.dir, id+doneSuffix) }
+
+// Get returns the record, or ErrSessionNotFound. A finished record wins over a
+// leftover open one (a crash between writing .done and removing .json).
 func (u *UploadSessions) Get(id string) (UploadSession, error) {
 	if !validUploadID(id) {
 		return UploadSession{}, fmt.Errorf("storage: invalid upload id %q", id)
 	}
-	raw, err := fs.ReadFile(u.root.FS(), u.recordPath(id))
+	raw, err := fs.ReadFile(u.root.FS(), u.donePath(id))
+	if errors.Is(err, fs.ErrNotExist) {
+		raw, err = fs.ReadFile(u.root.FS(), u.recordPath(id))
+	}
 	if errors.Is(err, fs.ErrNotExist) {
 		return UploadSession{}, ErrSessionNotFound
 	}
@@ -120,6 +135,18 @@ func (u *UploadSessions) Put(s UploadSession) error {
 	if err := u.root.MkdirAll(u.dir, 0o700); err != nil {
 		return err
 	}
+	if s.State == SessionDone {
+		// Write the finished record before dropping the open one: at every instant one of
+		// them names the session, and Get prefers .done.
+		if err := rootWriteFileAtomic(u.root, u.donePath(s.ID), raw, 0o600); err != nil {
+			return err
+		}
+		if err := u.root.Remove(u.recordPath(s.ID)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		rootSyncDir(u.root, u.dir)
+		return nil
+	}
 	if err := rootWriteFileAtomic(u.root, u.recordPath(s.ID), raw, 0o600); err != nil {
 		return err
 	}
@@ -127,8 +154,9 @@ func (u *UploadSessions) Put(s UploadSession) error {
 	return nil
 }
 
-// Count is how many session records exist (finished ones included until swept): the
-// caller's cap on open sessions.
+// Count is how many OPEN session records exist: the caller's cap on open
+// sessions. Finished (.done) records are retained only for idempotent retries
+// and never count, so a long run of completed uploads cannot fill the cap.
 func (u *UploadSessions) Count() (int, error) {
 	ents, err := fs.ReadDir(u.root.FS(), u.dir)
 	if err != nil {
@@ -139,7 +167,7 @@ func (u *UploadSessions) Count() (int, error) {
 	}
 	n := 0
 	for _, e := range ents {
-		if !e.IsDir() && strings.HasSuffix(e.Name(), ".json") {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), openSuffix) {
 			n++
 		}
 	}
@@ -151,10 +179,13 @@ func (u *UploadSessions) Delete(id string) error {
 	if !validUploadID(id) {
 		return fmt.Errorf("storage: invalid upload id %q", id)
 	}
-	if err := u.root.Remove(u.recordPath(id)); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
+	var errs error
+	for _, p := range []string{u.recordPath(id), u.donePath(id)} {
+		if err := u.root.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			errs = errors.Join(errs, err)
+		}
 	}
-	return nil
+	return errs
 }
 
 // Sweep removes records older than maxAge and, for a session that never
@@ -179,14 +210,34 @@ func (u *UploadSessions) Sweep(maxAge time.Duration, now time.Time) (int, error)
 		if e.IsDir() {
 			continue
 		}
-		if strings.HasSuffix(name, ".json.tmp") {
+		if strings.HasSuffix(name, openSuffix+".tmp") || strings.HasSuffix(name, doneSuffix+".tmp") {
 			if info, ierr := e.Info(); ierr == nil && now.Sub(info.ModTime()) > maxAge {
 				_ = u.root.Remove(path.Join(u.dir, name))
 			}
 			continue
 		}
-		id, ok := strings.CutSuffix(name, ".json")
+		if did, isDone := strings.CutSuffix(name, doneSuffix); isDone {
+			// A finished record exists only for idempotent retries: its own short
+			// retention, judged by when it was written.
+			if !validUploadID(did) {
+				continue
+			}
+			if info, ierr := e.Info(); ierr == nil && now.Sub(info.ModTime()) > min(maxAge, DoneRetention) {
+				if rerr := u.root.Remove(path.Join(u.dir, name)); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
+					errs = errors.Join(errs, rerr)
+					continue
+				}
+				removed++
+			}
+			continue
+		}
+		id, ok := strings.CutSuffix(name, openSuffix)
 		if !ok || !validUploadID(id) {
+			continue
+		}
+		if _, serr := u.root.Lstat(u.donePath(id)); serr == nil {
+			// Crash between writing .done and removing .json: the open record is stale.
+			_ = u.root.Remove(path.Join(u.dir, name))
 			continue
 		}
 		s, gerr := u.Get(id)

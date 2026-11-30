@@ -477,6 +477,10 @@ func TestOffsetStageRecoversPublishingCrash(t *testing.T) {
 	if err := st.sess.Put(rec); err != nil {
 		t.Fatal(err)
 	}
+	// the crash happened before the finished record was written: only the open one exists
+	if err := os.Remove(path.Join(dir, testSessionsDir, "crash.done")); err != nil {
+		t.Fatal(err)
+	}
 	_, err = OpenOffsetStage(r, "t.txt", 3, o)
 	var done *SessionDoneError
 	if !errors.As(err, &done) || done.Final != final {
