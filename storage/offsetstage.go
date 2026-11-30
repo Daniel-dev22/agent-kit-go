@@ -271,7 +271,7 @@ func OpenOffsetStage(root *os.Root, target string, size int64, opts OffsetOption
 		if opts.OnConflict == ConflictReplace {
 			// A replace keeps the file's permissions: the part is created with the old bits.
 			if fi, lerr := root.Lstat(target); lerr == nil && fi.Mode().IsRegular() {
-				if fi.Mode()&(fs.ModeSetuid|fs.ModeSetgid|fs.ModeSticky) != 0 {
+				if fi.Mode()&(fs.ModeSetuid|fs.ModeSetgid|fs.ModeSticky) != 0 || fi.Mode().Perm()&0o600 != 0o600 { // an unreopenable part: owner rw is required
 					return nil, fmt.Errorf("%w: %s", ErrModeNotCarried, target)
 				}
 				mode = fi.Mode().Perm()
@@ -437,12 +437,17 @@ func (s *OffsetStage) lockPart() (func(), error) { return lockFile(s.f) }
 // lockFile is the one implementation of the part lock: a non-blocking exclusive
 // lock on f, ErrUploadBusy when another open file description holds it. Sweep
 // takes the same lock, so it can never delete a part a live request is writing.
-func lockFile(f *os.File) (func(), error) {
+func lockFile(f *os.File) (func(), error) { return lockFileType(f, unix.F_WRLCK) }
+
+// lockFileType takes the lock with the given type (F_WRLCK for a writer, F_RDLCK for a
+// sweep that could only open the part read-only; a read lock still conflicts with a writer's
+// write lock, so the busy check holds).
+func lockFileType(f *os.File, typ int16) (func(), error) {
 	// An open-file-description lock (F_OFD_SETLK), not flock(2): it excludes another
 	// open file description in this process as well as other processes, and it needs
 	// only fcntl, which a seccomp allowlist for a file server already carries.
 	fd := int(f.Fd())
-	lk := unix.Flock_t{Type: unix.F_WRLCK, Whence: 0, Start: 0, Len: 0}
+	lk := unix.Flock_t{Type: typ, Whence: 0, Start: 0, Len: 0}
 	if err := unix.FcntlFlock(uintptr(fd), unix.F_OFD_SETLK, &lk); err != nil {
 		if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EACCES) {
 			return nil, ErrUploadBusy

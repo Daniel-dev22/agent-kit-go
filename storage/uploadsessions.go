@@ -9,6 +9,8 @@ import (
 	"path"
 	"strings"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // Upload session states. open: bytes are arriving. publishing: Finish chose
@@ -193,35 +195,109 @@ func (u *UploadSessions) Delete(id string) error {
 	return errs
 }
 
-// sweepPart removes an open session's part unless it is still in use: a part
-// whose lock a live request holds, or one written to within maxAge (an upload
-// is expired by its last activity, not by when it was opened), is left alone
-// and skip is true. The removal happens under the lock, so it cannot race a
-// writer that starts between the check and the unlink. A missing part is fine.
-func (u *UploadSessions) sweepPart(part string, maxAge time.Duration, now time.Time) (skip bool, err error) {
-	f, err := u.root.OpenFile(part, os.O_RDWR, 0)
+// removePart removes a session's part under the part lock. A part a live request holds
+// (the lock is busy) is never removed: skip is true. With checkAge, a part written to within
+// maxAge (an upload is expired by its last activity, not by when it was opened) is also left
+// alone. The removal happens under the lock, so it cannot race a writer that starts between
+// the check and the unlink. A missing part is fine.
+//
+// The part may be unopenable read-write (a legacy record whose part carries 0444): the lock
+// falls back to a read lock on a read-only open, which still conflicts with a writer's write
+// lock, and when even that open is refused the part is unlinked unlocked, because unlink needs
+// only directory write. A record must never become unsweepable or unabortable.
+func (u *UploadSessions) removePart(part string, checkAge bool, maxAge time.Duration, now time.Time) (skip bool, err error) {
+	f, lockType, err := openPartForRemoval(u.root, part)
 	if errors.Is(err, fs.ErrNotExist) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	defer f.Close()
-	unlock, err := lockFile(f)
-	if errors.Is(err, ErrUploadBusy) {
-		return true, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	defer unlock()
-	if fi, serr := f.Stat(); serr == nil && now.Sub(fi.ModTime()) <= maxAge {
-		return true, nil
+	if f != nil {
+		defer f.Close()
+		unlock, lerr := lockFileType(f, lockType)
+		if errors.Is(lerr, ErrUploadBusy) {
+			return true, nil
+		}
+		if lerr != nil {
+			return false, lerr
+		}
+		defer unlock()
+		if checkAge {
+			if fi, serr := f.Stat(); serr == nil && now.Sub(fi.ModTime()) <= maxAge {
+				return true, nil
+			}
+		}
+	} else if checkAge {
+		if fi, serr := u.root.Lstat(part); serr == nil && now.Sub(fi.ModTime()) <= maxAge {
+			return true, nil
+		}
 	}
 	if rerr := u.root.Remove(part); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
 		return false, rerr
 	}
 	return false, nil
+}
+
+// openPartForRemoval is the open chain: read-write with a write lock, then read-only with a
+// read lock, then no handle at all (nil file) when neither open is permitted.
+func openPartForRemoval(root *os.Root, part string) (*os.File, int16, error) {
+	f, err := root.OpenFile(part, os.O_RDWR, 0)
+	if err == nil {
+		return f, unix.F_WRLCK, nil
+	}
+	if !errors.Is(err, fs.ErrPermission) {
+		return nil, 0, err
+	}
+	f, err = root.OpenFile(part, os.O_RDONLY, 0)
+	if err == nil {
+		return f, unix.F_RDLCK, nil
+	}
+	if !errors.Is(err, fs.ErrPermission) {
+		return nil, 0, err
+	}
+	return nil, 0, nil
+}
+
+func (u *UploadSessions) sweepPart(part string, maxAge time.Duration, now time.Time) (skip bool, err error) {
+	return u.removePart(part, true, maxAge, now)
+}
+
+// holdsOnlyOldCopy reports whether a replace swapped but has not yet buried: the file at the
+// part path is then the ONLY copy of the old content and must never be removed; a retried
+// Finish buries it.
+func (u *UploadSessions) holdsOnlyOldCopy(s UploadSession) bool {
+	if s.State != SessionPublishing || s.OldIno == 0 {
+		return false
+	}
+	fi, err := u.root.Lstat(PartPath(s.Target, s.ID))
+	if err != nil {
+		return false
+	}
+	dev, ino := devIno(fi)
+	return dev == s.OldDev && ino == s.OldIno
+}
+
+// AbortSession discards a session by id without opening it: the part is removed (no age
+// check) and then the record. It works on any record, including one whose part is not
+// openable read-write. ErrUploadBusy while a live request holds the part or while a swapped
+// replace still needs its retried Finish; ErrSessionNotFound when there is no record.
+func (u *UploadSessions) AbortSession(id string) error {
+	s, err := u.Get(id)
+	if err != nil {
+		return err
+	}
+	if u.holdsOnlyOldCopy(s) {
+		return ErrUploadBusy
+	}
+	if s.State != SessionDone {
+		if skip, rerr := u.removePart(PartPath(s.Target, id), false, 0, time.Time{}); rerr != nil {
+			return rerr
+		} else if skip {
+			return ErrUploadBusy
+		}
+	}
+	return u.Delete(id)
 }
 
 // Sweep removes open sessions idle longer than maxAge and, for a session that
@@ -290,14 +366,8 @@ func (u *UploadSessions) Sweep(maxAge time.Duration, now time.Time) (int, error)
 		if age <= maxAge {
 			continue
 		}
-		if gerr == nil && s.State == SessionPublishing && s.OldIno != 0 {
-			// A replace swapped but not yet buried: the file at the part path is the ONLY copy
-			// of the old content. Never sweep it; a retried Finish buries it.
-			if fi, serr := u.root.Lstat(PartPath(s.Target, id)); serr == nil {
-				if dev, ino := devIno(fi); dev == s.OldDev && ino == s.OldIno {
-					continue
-				}
-			}
+		if gerr == nil && u.holdsOnlyOldCopy(s) {
+			continue
 		}
 		if gerr == nil && s.State != SessionDone {
 			skip, rerr := u.sweepPart(PartPath(s.Target, id), maxAge, now)
