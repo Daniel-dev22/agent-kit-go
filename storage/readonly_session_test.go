@@ -91,7 +91,7 @@ func TestSweepRemovesReadOnlyPart(t *testing.T) {
 func TestAbortSessionRemovesReadOnlyPartAndRecord(t *testing.T) {
 	skipIfRoot(t)
 	s, id, partAbs := plantReadOnlySession(t, 0o444)
-	if err := s.AbortSession(id); err != nil {
+	if _, _, err := s.AbortSession(id); err != nil {
 		t.Fatalf("AbortSession = %v", err)
 	}
 	if _, serr := os.Lstat(partAbs); !errors.Is(serr, os.ErrNotExist) {
@@ -100,7 +100,7 @@ func TestAbortSessionRemovesReadOnlyPartAndRecord(t *testing.T) {
 	if _, gerr := s.Get(id); !errors.Is(gerr, ErrSessionNotFound) {
 		t.Fatalf("record survived abort: %v", gerr)
 	}
-	if err := s.AbortSession(id); !errors.Is(err, ErrSessionNotFound) {
+	if _, _, err := s.AbortSession(id); !errors.Is(err, ErrSessionNotFound) {
 		t.Fatalf("second abort = %v, want ErrSessionNotFound", err)
 	}
 }
@@ -115,7 +115,7 @@ func TestAbortSessionBusyWhileWriterHoldsPart(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer release()
-	if err := o.Sessions.AbortSession("bb"); !errors.Is(err, ErrUploadBusy) {
+	if _, _, err := o.Sessions.AbortSession("bb"); !errors.Is(err, ErrUploadBusy) {
 		t.Fatalf("AbortSession with a live writer = %v, want ErrUploadBusy", err)
 	}
 	if _, gerr := o.Sessions.Get("bb"); gerr != nil {

@@ -78,19 +78,36 @@ func (e *SessionDoneError) Error() string { return "storage: upload already publ
 type UploadSessions struct {
 	root *os.Root
 	dir  string
+	// grave is where a swapped-but-unburied replace is finished by AbortSession and Sweep; nil
+	// means those leave such a session alone (a retried Finish buries it).
+	grave *RootGraveyard
 	// beforeRemove is a test seam run between the record read and the part removal; nil in production.
 	beforeRemove func()
 }
 
+// UploadSessionsOption configures NewUploadSessions.
+type UploadSessionsOption func(*UploadSessions)
+
+// WithGraveyard gives the sessions the graveyard a Replace publish buries into, so AbortSession
+// and Sweep can finish a swapped-but-unburied replace instead of leaving it for a retried
+// Finish that may never come.
+func WithGraveyard(g *RootGraveyard) UploadSessionsOption {
+	return func(u *UploadSessions) { u.grave = g }
+}
+
 // NewUploadSessions binds the record directory (slash-separated, relative).
-func NewUploadSessions(root *os.Root, dir string) (*UploadSessions, error) {
+func NewUploadSessions(root *os.Root, dir string, opts ...UploadSessionsOption) (*UploadSessions, error) {
 	if root == nil {
 		return nil, errors.New("storage: NewUploadSessions requires a root")
 	}
 	if !fs.ValidPath(dir) || dir == "." {
 		return nil, fmt.Errorf("storage: invalid sessions dir %q", dir)
 	}
-	return &UploadSessions{root: root, dir: dir}, nil
+	u := &UploadSessions{root: root, dir: dir}
+	for _, o := range opts {
+		o(u)
+	}
+	return u, nil
 }
 
 // Dir is the record directory relative to the root.
@@ -358,26 +375,52 @@ func (u *UploadSessions) holdsOnlyOldCopy(s UploadSession) bool {
 	return dev == s.OldDev && ino == s.OldIno
 }
 
+// settlePublishing runs OpenOffsetStage's recovery decision for a "publishing" record: it
+// finishes the bury of an already-swapped replace and recognises a publish whose Done write was
+// lost. When the session did publish, the record is rewritten as done and returned with true.
+func (u *UploadSessions) settlePublishing(s UploadSession) (UploadSession, bool, error) {
+	done, err := recoverPublishing(u.root, u.grave, PartPath(s.Target, s.ID), s)
+	if err != nil || !done {
+		return s, false, err
+	}
+	s.State = SessionDone
+	return s, true, u.Put(s)
+}
+
 // AbortSession discards a session by id without opening it: the part is removed (no age
 // check) and then the record. It works on any record, including one whose part is not
 // openable read-write. ErrUploadBusy while a live request holds the part or while a swapped
-// replace still needs its retried Finish; ErrSessionNotFound when there is no record.
-func (u *UploadSessions) AbortSession(id string) error {
+// replace still needs its retried Finish and the sessions have no graveyard to finish it with;
+// ErrSessionNotFound when there is no record.
+//
+// A session that already PUBLISHED is not abortable: a swapped replace has its bury finished, a
+// publishing record whose part became the final file is recognised, and a done record is left
+// alone. All three return published true with the record (Final, Replaced, TrashID for the
+// caller's answer); nothing is deleted except by the age-out.
+func (u *UploadSessions) AbortSession(id string) (rec UploadSession, published bool, err error) {
 	s, err := u.Get(id)
 	if err != nil {
-		return err
+		return s, false, err
 	}
-	if u.holdsOnlyOldCopy(s) {
-		return ErrUploadBusy
+	if s.State == SessionDone {
+		return s, true, nil
+	}
+	if u.holdsOnlyOldCopy(s) && u.grave == nil {
+		return s, false, ErrUploadBusy
+	}
+	if s.State == SessionPublishing {
+		if s, published, err = u.settlePublishing(s); err != nil || published {
+			return s, published, err
+		}
 	}
 	if s.State != SessionDone {
 		if skip, rerr := u.removePart(id, s, PartPath(s.Target, id), false, 0, time.Time{}); rerr != nil {
-			return rerr
+			return s, false, rerr
 		} else if skip {
-			return ErrUploadBusy
+			return s, false, ErrUploadBusy
 		}
 	}
-	return u.Delete(id)
+	return s, false, u.Delete(id)
 }
 
 // Sweep removes open sessions idle longer than maxAge and, for a session that
@@ -458,6 +501,14 @@ func (u *UploadSessions) Sweep(maxAge time.Duration, now time.Time) (int, error)
 			continue
 		}
 		if gerr == nil && u.holdsOnlyOldCopy(s) {
+			// The publish happened; only the bury is left. Finish it when the graveyard is
+			// known (the record then becomes a done one and ages out by DoneRetention),
+			// otherwise leave the old file for a retried Finish.
+			if u.grave != nil {
+				if _, _, rerr := u.settlePublishing(s); rerr != nil {
+					errs = errors.Join(errs, rerr)
+				}
+			}
 			continue
 		}
 		if gerr == nil && s.State != SessionDone {

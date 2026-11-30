@@ -33,7 +33,7 @@ func TestAbortSessionRefusesAPartSwappedUnderIt(t *testing.T) {
 	st := mustStage(t, r, "t.txt", 3, o)
 	putAll(t, st, "NEW")
 	swapUnder(o, st)
-	err := o.Sessions.AbortSession("ar")
+	_, _, err := o.Sessions.AbortSession("ar")
 	if !errors.Is(err, ErrUploadBusy) {
 		t.Fatalf("AbortSession = %v, want ErrUploadBusy", err)
 	}
