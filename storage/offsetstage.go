@@ -65,6 +65,16 @@ var (
 	// and its swap (or kept doing so). Nothing was lost: the swap was undone, the session stays
 	// open. The caller answers a non-retryable "changed" refusal.
 	ErrTargetChanged = errors.New("storage: the target changed during the replace")
+	// ErrModeNotCarried: the file being replaced has setuid, setgid or sticky bits the new
+	// inode cannot be given (no chmod under the confined profile). Refused, never stripped:
+	// a replace must not change a file's identity beyond its content.
+	ErrModeNotCarried = errors.New("storage: the replaced file's mode bits cannot be carried")
+	// ErrReplaceLinked: the target has other hard links; the swap would silently split them
+	// from the new content.
+	ErrReplaceLinked = errors.New("storage: the replaced file has other hard links")
+	// ErrReplaceGroup: the new inode would get a different group than the file it replaces
+	// (no fchown under the confined profile).
+	ErrReplaceGroup = errors.New("storage: the replaced file's group cannot be carried")
 )
 
 // OffsetError carries the offset the stage actually has.
@@ -231,11 +241,22 @@ func OpenOffsetStage(root *os.Root, target string, size int64, opts OffsetOption
 
 	rec, err := opts.Sessions.Get(id)
 	created := false
+	mode := opts.Mode & 0o666
 	switch {
 	case errors.Is(err, ErrSessionNotFound):
+		if opts.OnConflict == ConflictReplace {
+			// A replace keeps the file's permissions: the part is created with the old bits.
+			if fi, lerr := root.Lstat(target); lerr == nil && fi.Mode().IsRegular() {
+				if fi.Mode()&(fs.ModeSetuid|fs.ModeSetgid|fs.ModeSticky) != 0 {
+					return nil, fmt.Errorf("%w: %s", ErrModeNotCarried, target)
+				}
+				mode = fi.Mode().Perm()
+			}
+		}
+		m := uint32(mode)
 		rec = UploadSession{
 			ID: id, Target: target, Size: size, OnConflict: opts.OnConflict,
-			IfMatch: opts.IfMatch, Created: time.Now().UTC(), State: SessionOpen,
+			IfMatch: opts.IfMatch, Created: time.Now().UTC(), State: SessionOpen, Mode: &m,
 		}
 		if err := opts.Sessions.Put(rec); err != nil {
 			return nil, fmt.Errorf("upload %s: session record: %w", target, err)
@@ -255,7 +276,10 @@ func OpenOffsetStage(root *os.Root, target string, size int64, opts OffsetOption
 		}
 	}
 
-	st, err := openPart(root, part, size, opts.Mode&0o666)
+	if rec.Mode != nil {
+		mode = os.FileMode(*rec.Mode)
+	}
+	st, err := openPart(root, part, size, mode)
 	if err != nil {
 		if created {
 			_ = opts.Sessions.Delete(id)
@@ -263,7 +287,7 @@ func OpenOffsetStage(root *os.Root, target string, size int64, opts OffsetOption
 		return nil, fmt.Errorf("upload %s: %w", target, err)
 	}
 	st.target, st.rec = target, rec
-	st.chunk, st.mode, st.policy = opts.ChunkSize, opts.Mode&0o666, opts.OnConflict
+	st.chunk, st.mode, st.policy = opts.ChunkSize, mode, opts.OnConflict
 	st.sess, st.grave, st.pre = opts.Sessions, opts.Graveyard, opts.Precondition
 	return st, nil
 }
@@ -660,6 +684,26 @@ func (s *OffsetStage) replaceLocked() (string, error) {
 // exchangeLocked is steps 2 to 5 for an existing regular target. retry is true when the target
 // vanished before the swap (nothing was changed); the caller looks again.
 func (s *OffsetStage) exchangeLocked(old fs.FileInfo) (final string, retry bool, err error) {
+	// The new inode becomes the file, so everything the swap would silently change about it is
+	// checked here, before anything is recorded or swapped.
+	if old.Mode()&(fs.ModeSetuid|fs.ModeSetgid|fs.ModeSticky) != 0 {
+		return "", false, fmt.Errorf("%w: %s", ErrModeNotCarried, s.target)
+	}
+	if old.Mode().Perm() != s.mode {
+		return "", false, fmt.Errorf("%w: %s permissions are %04o, the upload was opened for %04o",
+			ErrTargetChanged, s.target, old.Mode().Perm(), s.mode)
+	}
+	if st, ok := old.Sys().(*syscall.Stat_t); ok && st.Nlink > 1 {
+		return "", false, fmt.Errorf("%w: %s has %d hard links", ErrReplaceLinked, s.target, st.Nlink)
+	}
+	if ost, ok := old.Sys().(*syscall.Stat_t); ok {
+		if pfi, perr := s.f.Stat(); perr == nil {
+			if pst, ok := pfi.Sys().(*syscall.Stat_t); ok && pst.Gid != ost.Gid {
+				return "", false, fmt.Errorf("%w: %s is group %d, the new file would be group %d",
+					ErrReplaceGroup, s.target, ost.Gid, pst.Gid)
+			}
+		}
+	}
 	id, err := NewEntryID()
 	if err != nil {
 		return "", false, err

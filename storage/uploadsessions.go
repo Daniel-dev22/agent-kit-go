@@ -53,6 +53,11 @@ type UploadSession struct {
 	// swapped session (part path holds OldIno) from an unswapped one (it holds PartIno) by them.
 	OldDev uint64 `json:"old_dev,omitempty"`
 	OldIno uint64 `json:"old_ino,omitempty"`
+	// Mode is the permission bits the part was created with. A part cannot be chmod'ed (no
+	// fchmod under a confined seccomp profile), so a Replace carries the old file's bits by
+	// creating the part with them; the record keeps them so a resume or a restart reopens the
+	// part with the same mode. Nil on records written before this field existed.
+	Mode *uint32 `json:"mode,omitempty"`
 }
 
 // SessionDoneError is returned by OpenOffsetStage for a session that already
