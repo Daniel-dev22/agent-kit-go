@@ -385,6 +385,14 @@ func (u *UploadSessions) Sweep(maxAge time.Duration, now time.Time) (int, error)
 			}
 			age = now.Sub(info.ModTime())
 		}
+		if gerr == nil && s.State == SessionDone {
+			// A finished session still filed as open (legacy or crashed writer) holds a
+			// cap slot: migrate it to .done now, whatever its age.
+			if perr := u.Put(s); perr != nil {
+				errs = errors.Join(errs, perr)
+			}
+			continue
+		}
 		if age <= maxAge {
 			continue
 		}

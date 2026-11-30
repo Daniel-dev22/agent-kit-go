@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -123,5 +124,42 @@ func TestUploadSessionsCrashLeavesBothRecords(t *testing.T) {
 	}
 	if got, err := s.Get("both"); err != nil || got.State != SessionDone {
 		t.Fatalf("done record lost: %+v, %v", got, err)
+	}
+}
+
+// K4: a legacy/crashed .json whose State is already Done is not an open session.
+// A boot-time Sweep migrates it to .done so Count frees the cap slot at once,
+// even though the record is far younger than maxAge.
+func TestUploadSessionsSweepMigratesDoneJSON(t *testing.T) {
+	r, dir := newTestRoot(t)
+	o := withEnv(t, r, OffsetOptions{})
+	sd := path.Join(dir, testSessionsDir)
+	if err := os.MkdirAll(sd, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(UploadSession{ID: "legacy1", State: SessionDone, Created: time.Now()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path.Join(sd, "legacy1.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := o.Sessions.Count(); n != 1 {
+		t.Fatalf("precondition: Count = %d, want 1", n)
+	}
+	if _, err := o.Sessions.Sweep(24*time.Hour, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := o.Sessions.Count(); n != 0 {
+		t.Fatalf("Count after sweep = %d, want 0", n)
+	}
+	if _, err := os.Stat(path.Join(sd, "legacy1.done")); err != nil {
+		t.Fatalf(".done not written: %v", err)
+	}
+	if _, err := os.Stat(path.Join(sd, "legacy1.json")); !os.IsNotExist(err) {
+		t.Fatalf(".json must be gone: %v", err)
+	}
+	if got, err := o.Sessions.Get("legacy1"); err != nil || got.State != SessionDone {
+		t.Fatalf("Get after migrate = %+v, %v", got, err)
 	}
 }
