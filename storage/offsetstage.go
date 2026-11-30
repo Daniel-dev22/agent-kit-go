@@ -160,6 +160,26 @@ func PartPath(target, id string) string {
 	return dir + "." + base + ".part-" + id
 }
 
+// generatedIDLen is the length of an id OpenOffsetStage mints itself: 12 random bytes, hex.
+const generatedIDLen = 24
+
+// IsPartName reports whether name is a part file of a session whose id the stage generated
+// (".<name>.part-<24 hex>"). A user file that merely contains ".part-" is not one, so a lister
+// can hide parts without hiding such files. A part made under a caller-supplied id of another
+// shape is not recognised here; the caller that supplies ids owns that shape.
+func IsPartName(name string) bool {
+	i := strings.LastIndex(name, ".part-")
+	if i <= 0 || name[0] != '.' || len(name)-i-len(".part-") != generatedIDLen {
+		return false
+	}
+	for _, c := range []byte(name[i+len(".part-"):]) {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
 // ValidUploadID reports whether id can name a session ([A-Za-z0-9_-], 1..64): a caller that
 // takes the id from a URL checks it before any lookup.
 func ValidUploadID(id string) bool { return validUploadID(id) }
