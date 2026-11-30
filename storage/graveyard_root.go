@@ -596,7 +596,7 @@ type SweepReport struct {
 	Bytes     int64       // recorded bytes left in the graveyard, oversized entries excluded
 	Oversized []RootEntry // entries bigger than the cap: never evicted by the size pass, aged out by time only
 
-	// Sized is true when this pass measured the graveyard (maxBytes > 0 and the listing worked).
+	// Sized is true when this pass measured the graveyard (the listing worked, whatever the cap).
 	// TotalBytes is then every byte still in it, oversized entries INCLUDED: what a purge could
 	// unlink, and so what a full disk can be told it may reclaim. It is a lower bound when
 	// TotalPartial (an unreadable subtree). Neither field means anything while Sized is false:
@@ -608,7 +608,8 @@ type SweepReport struct {
 
 // SweepBounded is Sweep plus a size bound: after the age pass, the oldest
 // buckets are removed until the recorded bytes fit under maxBytes. maxBytes <= 0
-// disables the bound.
+// disables eviction only: the graveyard is still measured (Sized), and with no cap
+// nothing is oversized.
 //
 // Policy for an entry that alone exceeds maxBytes (a user deletes a folder
 // bigger than the cap): it is EXEMPT from the size pass, excluded from the
@@ -623,9 +624,6 @@ type SweepReport struct {
 func (g RootGraveyard) SweepBounded(keepDays int, maxBytes int64, now time.Time) (SweepReport, error) {
 	pruned, err := g.Sweep(keepDays, now)
 	rep := SweepReport{Pruned: pruned}
-	if maxBytes <= 0 {
-		return rep, err
-	}
 	ents, lerr := g.List()
 	if lerr != nil {
 		return rep, errors.Join(err, lerr)
@@ -680,7 +678,7 @@ func (g RootGraveyard) SweepBounded(keepDays int, maxBytes int64, now time.Time)
 	var total int64
 	live := order[:0]
 	for _, b := range order {
-		if b.size > maxBytes {
+		if maxBytes > 0 && b.size > maxBytes {
 			rep.Oversized = append(rep.Oversized, b.ents...)
 			continue
 		}
@@ -688,7 +686,7 @@ func (g RootGraveyard) SweepBounded(keepDays int, maxBytes int64, now time.Time)
 		live = append(live, b)
 	}
 	for _, b := range live {
-		if total <= maxBytes {
+		if maxBytes <= 0 || total <= maxBytes {
 			break
 		}
 		if rmErr := g.root.RemoveAll(path.Join(g.dir, b.id)); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {

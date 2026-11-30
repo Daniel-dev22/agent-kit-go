@@ -22,7 +22,8 @@ func TestRootGraveyardSweepBoundedTotalIncludesOversized(t *testing.T) {
 	}
 }
 
-// An empty graveyard is a measured zero; a disabled bound measures nothing and says so.
+// An empty graveyard is a measured zero. K5: a disabled bound (maxBytes 0) still MEASURES, so a
+// full disk can be told what a purge may reclaim; only eviction is skipped and nothing is oversized.
 func TestRootGraveyardSweepBoundedSizedFlag(t *testing.T) {
 	g, _, dir := newRootGrave(t)
 	rep, err := g.SweepBounded(30, 10, graveT0)
@@ -31,8 +32,8 @@ func TestRootGraveyardSweepBoundedSizedFlag(t *testing.T) {
 	}
 	buryN(t, g, dir, "a", 6, graveT0)
 	rep, err = g.SweepBounded(30, 0, graveT0)
-	if err != nil || rep.Sized {
-		t.Fatalf("maxBytes 0: %+v, %v; want Sized false (unknown is not zero)", rep, err)
+	if err != nil || !rep.Sized || rep.TotalBytes != 6 || rep.Bytes != 6 || len(rep.Oversized) != 0 || rep.Pruned != 0 {
+		t.Fatalf("maxBytes 0: %+v, %v; want Sized, TotalBytes 6, nothing oversized or evicted", rep, err)
 	}
 }
 
