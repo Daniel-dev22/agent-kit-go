@@ -145,6 +145,10 @@ type OffsetStage struct {
 
 const maxNameBytes = 255
 
+// maxRenameTries bounds the " (N)" search of ConflictRename: a directory holding a thousand
+// copies of one name is refused with ErrConflict rather than scanned for ten thousand.
+const maxRenameTries = 1000
+
 // PartPath is the part file's path for target and id, so a caller can sweep
 // stale parts it has a record of without opening a stage.
 func PartPath(target, id string) string {
@@ -594,7 +598,7 @@ func (s *OffsetStage) publishLocked() (string, error) {
 		if stem == "" { // ".bashrc" has no extension
 			stem, ext = base, ""
 		}
-		for i := 0; i <= 10000; i++ {
+		for i := 0; i <= maxRenameTries; i++ {
 			cand := s.target
 			if i > 0 {
 				suffix := " (" + strconv.Itoa(i) + ")" + ext
@@ -607,6 +611,11 @@ func (s *OffsetStage) publishLocked() (string, error) {
 					st = st[:cut]
 				}
 				cand = dir + st + suffix
+			}
+			// A taken name is skipped with one Lstat: the durable publishing record is written
+			// only for a name that looks free, not once per collision.
+			if _, lerr := s.root.Lstat(cand); lerr == nil {
+				continue
 			}
 			if err := s.markPublishing(cand); err != nil {
 				return "", err

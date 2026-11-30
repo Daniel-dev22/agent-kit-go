@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"strconv"
 	"io"
 	"io/fs"
 	"math/rand/v2"
@@ -287,6 +288,24 @@ func TestOffsetStageRenameWalksPastTakenNames(t *testing.T) {
 	putAll(t, st, "N")
 	if final, err := st.Finish(); err != nil || final != "t (3).txt" {
 		t.Fatalf("Finish = (%q, %v), want t (3).txt", final, err)
+	}
+}
+
+// A directory that already holds every " (N)" name up to the bound is a conflict, found by
+// probing, not by writing a durable publishing record per taken name.
+func TestOffsetStageRenameSearchIsBounded(t *testing.T) {
+	r, dir := newTestRoot(t)
+	_ = os.WriteFile(path.Join(dir, "t.txt"), []byte("x"), 0o644)
+	for i := 1; i <= maxRenameTries; i++ {
+		_ = os.WriteFile(path.Join(dir, "t ("+strconv.Itoa(i)+").txt"), []byte("x"), 0o644)
+	}
+	st := mustStage(t, r, "t.txt", 1, OffsetOptions{ID: "full", OnConflict: ConflictRename})
+	putAll(t, st, "N")
+	if _, err := st.Finish(); !errors.Is(err, ErrConflict) {
+		t.Fatalf("Finish = %v, want ErrConflict once every name up to the bound is taken", err)
+	}
+	if _, err := os.Stat(path.Join(dir, "t ("+strconv.Itoa(maxRenameTries+1)+").txt")); err == nil {
+		t.Fatal("the search went past the bound")
 	}
 }
 
