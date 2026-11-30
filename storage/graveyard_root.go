@@ -356,7 +356,9 @@ func (g RootGraveyard) sweepOrphanSidecars(now time.Time) error {
 			continue
 		}
 		id, isMeta := strings.CutSuffix(name, rootGraveMetaSuffix)
-		if !isMeta && !strings.HasSuffix(name, rootGraveMetaSuffix+".tmp") {
+		// <id>.json.<8 hex>.tmp is rootWriteFileAtomic's unique temp.
+		isTmp := strings.HasSuffix(name, ".tmp") && strings.Contains(name, rootGraveMetaSuffix+".")
+		if !isMeta && !isTmp {
 			continue
 		}
 		// A sidecar whose bucket exists is live; a .tmp is a crashed atomic write

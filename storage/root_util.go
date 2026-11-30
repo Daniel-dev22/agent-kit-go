@@ -1,13 +1,22 @@
 package storage
 
-import "os"
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"os"
+)
 
-// rootWriteFileAtomic writes data to rel inside root via rel+".tmp" + fsync +
-// rename, the os.Root counterpart of AtomicWriteJSON. A leftover .tmp from a
-// crash is overwritten by the next call.
+// rootWriteFileAtomic writes data to rel inside root via a unique rel+"."+<8 hex>+".tmp" +
+// fsync + rename, the os.Root counterpart of AtomicWriteJSON. The name is unique and created
+// O_EXCL, so two concurrent writers of one rel never share (and truncate) a temp file; the
+// last rename wins. A leftover .tmp from a crash is removed by Sweep by age.
 func rootWriteFileAtomic(root *os.Root, rel string, data []byte, perm os.FileMode) error {
-	tmp := rel + ".tmp"
-	f, err := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
+	var nonce [4]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return err
+	}
+	tmp := rel + "." + hex.EncodeToString(nonce[:]) + ".tmp"
+	f, err := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
 	if err != nil {
 		return err
 	}

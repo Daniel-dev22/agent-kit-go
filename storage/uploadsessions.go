@@ -248,7 +248,7 @@ func (u *UploadSessions) Sweep(maxAge time.Duration, now time.Time) (int, error)
 		if e.IsDir() {
 			continue
 		}
-		if strings.HasSuffix(name, openSuffix+".tmp") || strings.HasSuffix(name, doneSuffix+".tmp") {
+		if strings.HasSuffix(name, ".tmp") { // an atomic write's unique temp, orphaned by a crash
 			if info, ierr := e.Info(); ierr == nil && now.Sub(info.ModTime()) > maxAge {
 				_ = u.root.Remove(path.Join(u.dir, name))
 			}
