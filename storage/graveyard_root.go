@@ -11,6 +11,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -23,6 +24,9 @@ const DefaultRootGraveyardDir = ".graveyard"
 // counts. Past it the sidecar is flagged Partial and SweepBounded completes it
 // off the request path. A var so a test can lower it.
 var measureBudget int64 = 100_000
+
+// measureWalks counts directory walks, so a test can prove an operation walks a tree once.
+var measureWalks atomic.Int64
 
 const (
 	rootGraveMetaSuffix = ".json"
@@ -123,6 +127,7 @@ func measure(root *os.Root, rel string, top fs.FileInfo, budget int64) (entries,
 	if !top.IsDir() {
 		return 1, top.Size(), false
 	}
+	measureWalks.Add(1)
 	_ = fs.WalkDir(root.FS(), rel, func(_ string, d fs.DirEntry, werr error) error {
 		if werr != nil {
 			partial = true
@@ -183,6 +188,112 @@ func (g RootGraveyard) Discard(e RootEntry) error {
 		err = errors.Join(err, serr)
 	}
 	return err
+}
+
+// ErrInvalidEntryID is a Purge id that is not a bucket id this graveyard mints (32 lowercase hex).
+// It is refused before any filesystem call, so a path fragment can never reach the root.
+var ErrInvalidEntryID = errors.New("storage: not a graveyard entry id")
+
+// PurgeResult is what a purge unlinked. Bytes and Entries are measured from the tree itself just
+// before it is removed, never read from a sidecar (which anyone able to write the root can forge
+// or leave partial). Partial marks them as lower bounds (an unreadable subtree).
+type PurgeResult struct {
+	Buckets int
+	Entries int64
+	Bytes   int64
+	Partial bool
+}
+
+func validBucketID(id string) bool {
+	if len(id) != 32 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		if c := id[i]; !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// Purge removes one buried entry (its bucket and sidecar) now instead of when retention gets to
+// it: the way out of a full disk, where a delete only moved bytes into the graveyard. It is
+// idempotent: an id that is already gone answers a zero result and nil.
+//
+// It writes NOTHING before it unlinks (no sidecar rewrite, no temp or lock file), so it works on a
+// disk that refuses every write. The id must be a minted bucket id; anything else is
+// ErrInvalidEntryID. A bucket that is a symlink or a plain file is unlinked itself and never
+// followed, so a link planted at <dir>/<id> cannot make a purge reach what it points at.
+func (g RootGraveyard) Purge(id string) (PurgeResult, error) {
+	if !validBucketID(id) {
+		return PurgeResult{}, ErrInvalidEntryID
+	}
+	return g.purgeBucket(id)
+}
+
+// PurgeAll empties the graveyard: every bucket, sidecar and stray temp file. Same guarantees as
+// Purge. A missing graveyard is a zero result.
+func (g RootGraveyard) PurgeAll() (PurgeResult, error) {
+	ents, err := fs.ReadDir(g.root.FS(), g.dir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return PurgeResult{}, nil
+		}
+		return PurgeResult{}, err
+	}
+	var total PurgeResult
+	var errs error
+	for _, e := range ents {
+		name := e.Name()
+		if strings.HasSuffix(name, rootGraveMetaSuffix) || !e.IsDir() {
+			if rerr := g.root.Remove(path.Join(g.dir, name)); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
+				errs = errors.Join(errs, rerr)
+			}
+			continue
+		}
+		res, perr := g.purgeBucket(name)
+		total.Buckets += res.Buckets
+		total.Entries += res.Entries
+		total.Bytes += res.Bytes
+		total.Partial = total.Partial || res.Partial
+		errs = errors.Join(errs, perr)
+	}
+	return total, errs
+}
+
+// purgeBucket unlinks <dir>/<id> and its sidecar. id is one path component: either validated by
+// Purge or read from the directory by PurgeAll.
+func (g RootGraveyard) purgeBucket(id string) (PurgeResult, error) {
+	bucket := path.Join(g.dir, id)
+	var res PurgeResult
+	top, err := g.root.Lstat(bucket)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		// Already purged or swept; a stray sidecar still goes.
+	case err != nil:
+		return res, fmt.Errorf("purge %s: %w", id, err)
+	case top.IsDir():
+		res.Entries, res.Bytes, res.Partial = measure(g.root, bucket, top, 0)
+		if rerr := g.root.RemoveAll(bucket); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
+			// Report what actually went: the difference to what is left.
+			left, leftBytes, _ := measure(g.root, bucket, top, 0)
+			res.Entries -= min(res.Entries, left)
+			res.Bytes -= min(res.Bytes, leftBytes)
+			res.Partial = true
+			return res, fmt.Errorf("purge %s: %w", id, rerr)
+		}
+		res.Buckets = 1
+	default:
+		// A symlink or a plain file where a bucket belongs: unlink the name, never the target.
+		if rerr := g.root.Remove(bucket); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
+			return res, fmt.Errorf("purge %s: %w", id, rerr)
+		}
+		res.Buckets = 1
+	}
+	if serr := g.root.Remove(g.sidecarPath(id)); serr != nil && !errors.Is(serr, fs.ErrNotExist) {
+		return res, fmt.Errorf("purge %s: sidecar: %w", id, serr)
+	}
+	return res, nil
 }
 
 // NewEntryID mints a graveyard bucket id, so a caller can record where an old file will go
@@ -384,6 +495,15 @@ type SweepReport struct {
 	Pruned    int         // payloads removed (age pass + size pass)
 	Bytes     int64       // recorded bytes left in the graveyard, oversized entries excluded
 	Oversized []RootEntry // entries bigger than the cap: never evicted by the size pass, aged out by time only
+
+	// Sized is true when this pass measured the graveyard (maxBytes > 0 and the listing worked).
+	// TotalBytes is then every byte still in it, oversized entries INCLUDED: what a purge could
+	// unlink, and so what a full disk can be told it may reclaim. It is a lower bound when
+	// TotalPartial (an unreadable subtree). Neither field means anything while Sized is false:
+	// unknown is not zero.
+	Sized        bool
+	TotalBytes   int64
+	TotalPartial bool
 }
 
 // SweepBounded is Sweep plus a size bound: after the age pass, the oldest
@@ -418,6 +538,7 @@ func (g RootGraveyard) SweepBounded(keepDays int, maxBytes int64, now time.Time)
 	}
 	byID := map[string]*bucketInfo{}
 	var order []*bucketInfo
+	var totalPartial bool
 	for _, e := range ents {
 		b := byID[e.ID]
 		if b == nil {
@@ -429,22 +550,31 @@ func (g RootGraveyard) SweepBounded(keepDays int, maxBytes int64, now time.Time)
 		sz := e.Meta.Bytes
 		if !e.HasMeta || e.Meta.Partial {
 			if info, serr := g.root.Lstat(e.Path); serr == nil {
-				_, bytes, partial := measure(g.root, e.Path, info, 0)
+				// One walk yields both the entry count and the bytes (L3).
+				entries, bytes, partial := measure(g.root, e.Path, info, 0)
 				sz = bytes
+				totalPartial = totalPartial || partial
 				if e.HasMeta && !partial {
 					m := e.Meta
-					m.Bytes, m.Partial = bytes, false
-					entries, _, _ := measure(g.root, e.Path, info, 0)
-					m.Entries = entries
+					m.Bytes, m.Entries, m.Partial = bytes, entries, false
 					if raw, merr := json.Marshal(m); merr == nil {
 						err = errors.Join(err, rootWriteFileAtomic(g.root, g.sidecarPath(e.ID), raw, 0o600))
 					}
 				}
 			} else {
+				// Gone or unreadable between List and here: its size is unknown, so the total is
+				// a lower bound.
+				totalPartial = true
 				err = errors.Join(err, serr)
 			}
+		} else {
+			totalPartial = totalPartial || e.Meta.Partial
 		}
 		b.size += sz
+	}
+	rep.Sized, rep.TotalPartial = true, totalPartial
+	for _, b := range order {
+		rep.TotalBytes += b.size
 	}
 	slices.SortFunc(order, func(a, b *bucketInfo) int { return strings.Compare(a.first, b.first) })
 	var total int64
@@ -469,6 +599,7 @@ func (g RootGraveyard) SweepBounded(keepDays int, maxBytes int64, now time.Time)
 			err = errors.Join(err, serr)
 		}
 		total -= b.size
+		rep.TotalBytes -= b.size
 		rep.Pruned += len(b.ents)
 	}
 	rep.Bytes = total
