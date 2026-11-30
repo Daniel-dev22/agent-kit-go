@@ -86,6 +86,41 @@ func TestOffsetStagePreconditionRefusalChangesNothing(t *testing.T) {
 	}
 }
 
+// A foreign (symlinked) graveyard is refused BEFORE the swap: the target keeps its inode and
+// content, the part is still there, the session is still open, and a retry repeats the refusal
+// without ever having published.
+func TestOffsetStageReplaceRefusesUnsafeGraveyardBeforeSwap(t *testing.T) {
+	r, dir := newTestRoot(t)
+	tgt := path.Join(dir, "t.txt")
+	_ = os.WriteFile(tgt, []byte("OLD"), 0o644)
+	o := withEnv(t, r, OffsetOptions{ID: "gy", OnConflict: ConflictReplace})
+	st := mustStage(t, r, "t.txt", 3, o)
+	putAll(t, st, "NEW")
+	if err := os.Symlink(t.TempDir(), path.Join(dir, DefaultRootGraveyardDir)); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := os.Lstat(tgt)
+	bdev, bino := devIno(before)
+	for i := 0; i < 2; i++ {
+		if _, err := st.Finish(); !errors.Is(err, ErrForeignGraveyard) {
+			t.Fatalf("Finish #%d = %v, want ErrForeignGraveyard", i, err)
+		}
+		if b, _ := os.ReadFile(tgt); string(b) != "OLD" {
+			t.Fatalf("target = %q, want OLD untouched", b)
+		}
+		after, _ := os.Lstat(tgt)
+		if dev, ino := devIno(after); dev != bdev || ino != bino {
+			t.Fatalf("target inode changed: %d/%d -> %d/%d", bdev, bino, dev, ino)
+		}
+		if _, err := os.Lstat(path.Join(dir, PartPath("t.txt", "gy"))); err != nil {
+			t.Fatalf("part gone: %v", err)
+		}
+		if rec, _ := o.Sessions.Get("gy"); rec.State != SessionOpen || rec.Replaced || rec.TrashID != "" {
+			t.Fatalf("record = %+v, want open and not replaced", rec)
+		}
+	}
+}
+
 // With the target absent the precondition is still asked, with nil.
 func TestOffsetStagePreconditionSeesAbsentTarget(t *testing.T) {
 	r, _ := newTestRoot(t)

@@ -748,6 +748,11 @@ func (s *OffsetStage) exchangeLocked(old fs.FileInfo) (final string, retry bool,
 			}
 		}
 	}
+	// The old file is buried AFTER the swap, so an unsafe graveyard must refuse now, while a
+	// refusal still leaves the target, the part and the open session untouched.
+	if err := s.grave.checkDir(); err != nil {
+		return "", false, err
+	}
 	id, err := NewEntryID()
 	if err != nil {
 		return "", false, err
