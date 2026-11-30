@@ -181,3 +181,18 @@ func TestRootGraveyardPurgeAllEmptiesTheGraveyard(t *testing.T) {
 		t.Fatalf("PurgeAll touched a user file: %v", serr)
 	}
 }
+
+func TestRootGraveyardEntryMeta(t *testing.T) {
+	g, _, dir := newRootGrave(t)
+	writeTree(t, dir, map[string]string{"a": "12345"})
+	e := mustBury(t, g, "a", graveT0)
+	m, ok := g.EntryMeta(e.ID)
+	if !ok || m.Bytes != 5 || m.OrigPath != "a" {
+		t.Fatalf("EntryMeta = (%+v, %v), want the 5-byte entry for a", m, ok)
+	}
+	for _, id := range []string{"", "../a", strings.Repeat("0", 32)} {
+		if _, ok := g.EntryMeta(id); ok {
+			t.Fatalf("EntryMeta(%q) answered for an id with no entry", id)
+		}
+	}
+}

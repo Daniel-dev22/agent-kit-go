@@ -391,6 +391,16 @@ func (g RootGraveyard) buryAs(rel, orig, id string, at time.Time, keep, fileOnly
 	return RootEntry{ID: id, Name: payloadName, Path: dst, Meta: meta, HasMeta: true}, nil
 }
 
+// EntryMeta reads one entry's sidecar by its minted bucket id: what a caller that did not do the
+// burial itself (a replace adopts the old file inside the kit) needs to account for it. ok is
+// false for an id that is not a bucket id, a missing sidecar or an unreadable one.
+func (g RootGraveyard) EntryMeta(id string) (RootEntryMeta, bool) {
+	if !validBucketID(id) {
+		return RootEntryMeta{}, false
+	}
+	return g.readSidecar(id)
+}
+
 func (g RootGraveyard) readSidecar(id string) (RootEntryMeta, bool) {
 	raw, err := fs.ReadFile(g.root.FS(), g.sidecarPath(id))
 	if err != nil {
