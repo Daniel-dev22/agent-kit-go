@@ -4,12 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"strconv"
 	"io"
 	"io/fs"
 	"math/rand/v2"
 	"os"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -505,16 +505,19 @@ func TestOffsetStageRecoversPublishingCrash(t *testing.T) {
 	if !errors.As(err, &done) || done.Final != final {
 		t.Fatalf("recovery err = %v, want SessionDoneError", err)
 	}
-	// Somebody else's file at the path is NOT this upload: a new part opens.
+	// Somebody else's file at the path is NOT this upload, and the part is gone: a
+	// resume never recreates it, so the session is gone (the client starts a new one).
 	if err := os.Remove(path.Join(dir, "t.txt")); err != nil {
 		t.Fatal(err)
 	}
 	_ = os.WriteFile(path.Join(dir, "t.txt"), []byte("STRANGER"), 0o644)
-	st2, err := OpenOffsetStage(r, "t.txt", 3, o)
-	if err != nil {
+	_, err = OpenOffsetStage(r, "t.txt", 3, o)
+	if errors.As(err, &done) {
 		t.Fatalf("stranger at final was taken for our upload: %v", err)
 	}
-	_ = st2.Close()
+	if !errors.Is(err, ErrSessionGone) {
+		t.Fatalf("stranger at final err = %v, want ErrSessionGone", err)
+	}
 }
 
 // Two handles on one session (two requests): they never interleave. The loser
@@ -723,5 +726,25 @@ func TestRenameNoReplace(t *testing.T) {
 	}
 	if es, _ := os.ReadDir(outside); len(es) != 0 {
 		t.Fatalf("wrote outside the root: %v", es)
+	}
+}
+
+// A resume (the session record exists) must never recreate a part that was swept:
+// recreating it would restart the upload at offset 0 under a record that claims
+// otherwise. The brand-new-session path is the only one that creates the part.
+func TestOffsetStageResumeWithSweptPartIsGone(t *testing.T) {
+	r, _ := newTestRoot(t)
+	o := withEnv(t, r, OffsetOptions{ID: "sweptsess"})
+	st := mustStage(t, r, "a.bin", 4, o)
+	putAll(t, st, "ab")
+	_ = st.Close()
+	if err := r.Remove(PartPath("a.bin", "sweptsess")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenOffsetStage(r, "a.bin", 4, o); !errors.Is(err, ErrSessionGone) {
+		t.Fatalf("resume with swept part err = %v, want ErrSessionGone", err)
+	}
+	if _, err := r.Lstat(PartPath("a.bin", "sweptsess")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("resume recreated the part: %v", err)
 	}
 }

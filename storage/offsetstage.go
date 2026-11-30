@@ -303,7 +303,7 @@ func OpenOffsetStage(root *os.Root, target string, size int64, opts OffsetOption
 	if rec.Mode != nil {
 		mode = os.FileMode(*rec.Mode)
 	}
-	st, err := openPart(root, part, size, mode)
+	st, err := openPart(root, part, size, mode, created)
 	if err != nil {
 		if created {
 			_ = opts.Sessions.Delete(id)
@@ -343,7 +343,10 @@ func devIno(fi fs.FileInfo) (dev, ino uint64) {
 	return 0, 0
 }
 
-func openPart(root *os.Root, part string, size int64, mode os.FileMode) (*OffsetStage, error) {
+// openPart opens the part file. Only a brand-new session (create) may create it: a
+// resume whose part is gone returns ErrSessionGone rather than silently restarting the
+// upload at offset 0 under a record that says otherwise.
+func openPart(root *os.Root, part string, size int64, mode os.FileMode, create bool) (*OffsetStage, error) {
 	if fi, err := root.Lstat(part); err == nil && !fi.Mode().IsRegular() {
 		return nil, fmt.Errorf("part %s is not a regular file", part)
 	}
@@ -352,8 +355,15 @@ func openPart(root *os.Root, part string, size int64, mode os.FileMode) (*Offset
 	// process-wide umask change would race across goroutines. The kernel applies the
 	// process umask to this mode, so Finish verifies the result and refuses loudly
 	// (ErrModeMasked) instead of publishing a narrower mode than was asked for.
-	f, err := root.OpenFile(part, os.O_RDWR|os.O_CREATE, mode)
+	flags := os.O_RDWR
+	if create {
+		flags |= os.O_CREATE
+	}
+	f, err := root.OpenFile(part, flags, mode)
 	if err != nil {
+		if !create && errors.Is(err, fs.ErrNotExist) {
+			return nil, ErrSessionGone
+		}
 		return nil, err
 	}
 	st := &OffsetStage{root: root, part: part, f: f}
