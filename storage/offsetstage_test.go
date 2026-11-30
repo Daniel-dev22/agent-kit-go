@@ -645,6 +645,11 @@ func TestUploadSessionsSweepRemovesStalePartAndRecord(t *testing.T) {
 	if err := o.Sessions.Put(rec); err != nil {
 		t.Fatal(err)
 	}
+	// idle too: the part has not been written for 48 h either
+	stale := time.Now().Add(-48 * time.Hour)
+	if err := os.Chtimes(path.Join(dir, PartPath("old.bin", "old")), stale, stale); err != nil {
+		t.Fatal(err)
+	}
 	n, err := o.Sessions.Sweep(24*time.Hour, time.Now())
 	if err != nil || n != 1 {
 		t.Fatalf("Sweep = (%d, %v), want (1, nil)", n, err)

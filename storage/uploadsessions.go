@@ -188,10 +188,43 @@ func (u *UploadSessions) Delete(id string) error {
 	return errs
 }
 
-// Sweep removes records older than maxAge and, for a session that never
-// published, its part file too. It returns how many sessions it removed. A
-// record is judged by its Created stamp; one that cannot be read is judged by
-// its file's mtime and removed without a part (its target is unknown).
+// sweepPart removes an open session's part unless it is still in use: a part
+// whose lock a live request holds, or one written to within maxAge (an upload
+// is expired by its last activity, not by when it was opened), is left alone
+// and skip is true. The removal happens under the lock, so it cannot race a
+// writer that starts between the check and the unlink. A missing part is fine.
+func (u *UploadSessions) sweepPart(part string, maxAge time.Duration, now time.Time) (skip bool, err error) {
+	f, err := u.root.OpenFile(part, os.O_RDWR, 0)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	unlock, err := lockFile(f)
+	if errors.Is(err, ErrUploadBusy) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
+	if fi, serr := f.Stat(); serr == nil && now.Sub(fi.ModTime()) <= maxAge {
+		return true, nil
+	}
+	if rerr := u.root.Remove(part); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
+		return false, rerr
+	}
+	return false, nil
+}
+
+// Sweep removes open sessions idle longer than maxAge and, for a session that
+// never published, its part file too. It returns how many sessions it removed.
+// Idle means neither the record's Created stamp nor the part's last write is
+// within maxAge, and no live request holds the part. A record that cannot be
+// read is judged by its file's mtime and removed without a part (its target is
+// unknown). Finished records follow DoneRetention instead.
 func (u *UploadSessions) Sweep(maxAge time.Duration, now time.Time) (int, error) {
 	if maxAge <= 0 {
 		return 0, nil
@@ -262,8 +295,12 @@ func (u *UploadSessions) Sweep(maxAge time.Duration, now time.Time) (int, error)
 			}
 		}
 		if gerr == nil && s.State != SessionDone {
-			if rerr := u.root.Remove(PartPath(s.Target, id)); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
+			skip, rerr := u.sweepPart(PartPath(s.Target, id), maxAge, now)
+			if rerr != nil {
 				errs = errors.Join(errs, rerr)
+				continue
+			}
+			if skip {
 				continue
 			}
 		}

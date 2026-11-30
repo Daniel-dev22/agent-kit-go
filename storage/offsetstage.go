@@ -384,11 +384,16 @@ func (s *OffsetStage) verifyLinked() error {
 }
 
 // lockPart takes the cross-handle exclusion and returns its release.
-func (s *OffsetStage) lockPart() (func(), error) {
+func (s *OffsetStage) lockPart() (func(), error) { return lockFile(s.f) }
+
+// lockFile is the one implementation of the part lock: a non-blocking exclusive
+// lock on f, ErrUploadBusy when another open file description holds it. Sweep
+// takes the same lock, so it can never delete a part a live request is writing.
+func lockFile(f *os.File) (func(), error) {
 	// An open-file-description lock (F_OFD_SETLK), not flock(2): it excludes another
 	// open file description in this process as well as other processes, and it needs
 	// only fcntl, which a seccomp allowlist for a file server already carries.
-	fd := int(s.f.Fd())
+	fd := int(f.Fd())
 	lk := unix.Flock_t{Type: unix.F_WRLCK, Whence: 0, Start: 0, Len: 0}
 	if err := unix.FcntlFlock(uintptr(fd), unix.F_OFD_SETLK, &lk); err != nil {
 		if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EACCES) {
