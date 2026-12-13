@@ -507,6 +507,14 @@ func TestOffsetStageRecoversPublishingCrash(t *testing.T) {
 	}
 	// Somebody else's file at the path is NOT this upload, and the part is gone: a
 	// resume never recreates it, so the session is gone (the client starts a new one).
+	// Keep our inode allocated (a second link) while the name is removed. Recovery
+	// recognises its upload by dev+inode, and a filesystem hands a just-freed inode
+	// number to the very next file it creates, so without this the "stranger" below
+	// is sometimes given OUR inode number and is rightly (by that identity) taken
+	// for our upload: the intermittent failure seen under load.
+	if err := os.Link(path.Join(dir, "t.txt"), path.Join(dir, "keep-our-inode")); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Remove(path.Join(dir, "t.txt")); err != nil {
 		t.Fatal(err)
 	}

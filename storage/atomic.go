@@ -129,6 +129,19 @@ func CopyToFileAtomic(ctx context.Context, r io.Reader, dst string, h hash.Hash)
 // AtomicWriteJSON writes payload to dst via tmp+rename, with fsync. Used by the
 // manifest writer and the chunk-stage bitmap sidecar.
 func AtomicWriteJSON(dst string, payload []byte) error {
+	return atomicWriteJSON(dst, payload, false)
+}
+
+// AtomicWriteJSONDurable is AtomicWriteJSON plus an fsync of the parent
+// directory after the rename, so the new name itself survives power loss and a
+// cursor can never roll back to its predecessor. It costs one extra fsync per
+// write, which is why it is a separate function: AtomicWriteJSON's callers (the
+// per-chunk bitmap sidecar, manifests) keep their measured cost unchanged.
+func AtomicWriteJSONDurable(dst string, payload []byte) error {
+	return atomicWriteJSON(dst, payload, true)
+}
+
+func atomicWriteJSON(dst string, payload []byte, syncDir bool) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
@@ -152,7 +165,15 @@ func AtomicWriteJSON(dst string, payload []byte) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmpPath, dst)
+	if err := os.Rename(tmpPath, dst); err != nil {
+		return err
+	}
+	if syncDir {
+		// Durable means the rename survives power loss: a failed directory
+		// fsync is an error, not something to hide behind a successful write.
+		return syncParentDirErr(dst)
+	}
+	return nil
 }
 
 // MoveAtomic renames src → dst, creating dst's parent dir if needed. Used by
@@ -168,8 +189,19 @@ func MoveAtomic(src, dst string) error {
 // syncParentDir fsyncs the directory containing path so a preceding rename is
 // durable after a crash. Best-effort — a failure here doesn't fail the write.
 func syncParentDir(path string) {
-	if d, err := os.Open(filepath.Dir(path)); err == nil {
-		_ = d.Sync()
-		_ = d.Close()
+	_ = syncParentDirErr(path)
+}
+
+// syncParentDirErr is syncParentDir that reports the failure, for the durable
+// writers that must not claim durability they did not get.
+func syncParentDirErr(path string) error {
+	d, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return err
 	}
+	syncErr := d.Sync()
+	if err := d.Close(); syncErr == nil {
+		syncErr = err
+	}
+	return syncErr
 }
