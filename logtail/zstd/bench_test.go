@@ -14,10 +14,13 @@ type benchCase struct {
 }
 
 var benchCases = []benchCase{
-	{"literal-heavy/random1m.l1", "random1m.l1.zst"},
+	{"raw-blocks/random1m.l1", "random1m.l1.zst"}, // incompressible: measures memcpy only
+	{"literal-heavy/skewed256k.l3", "literals256k.l3.zst"}, // Huffman literals dominate
 	{"sequence-heavy/syslog200k.l3", "syslog200k.l3.zst"},
 	{"small-object/syslog8k.l3", "syslog8k.l3.zst"},
-	{"small-object/payload300B.l3", "syslog300.l3.zst"},
+	{"small-object/payload300B.l3", "syslog300.l3.zst"}, // piped: window descriptor, no content size
+	{"journald/obj300B.l3", "journald300.l3.zst"},        // single-segment frame with content size
+	{"journald/obj4k.l3", "journald4k.l3.zst"},
 }
 
 func loadBenchInput(tb testing.TB, c benchCase) ([]byte, int) {
@@ -57,27 +60,54 @@ func BenchmarkDecode(b *testing.B) {
 	}
 }
 
+// TestDecodeAllocsSteadyState is the zero-allocation gate for the journal
+// reader's hot path: a reused destination and reused decoder state must not
+// allocate, whether the state is a Decoder's or the package pool's.
 func TestDecodeAllocsSteadyState(t *testing.T) {
-	src := readFixture(t, "syslog8k.l3.zst")
-	z := NewDecoder()
-	first, err := z.Decode(nil, src, Limits{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	dst := make([]byte, 0, len(first))
-	for range 3 { // warm-up
-		if _, err := z.Decode(dst[:0], src, Limits{}); err != nil {
+	for _, file := range []string{"syslog8k.l3.zst", "journald300.l3.zst", "journald4k.l3.zst"} {
+		src := readFixture(t, file)
+		first, err := Decode(nil, src, Limits{})
+		if err != nil {
 			t.Fatal(err)
 		}
+		dst := make([]byte, 0, len(first))
+		z := NewDecoder()
+		paths := map[string]func() error{
+			"Decoder": func() error { _, err := z.Decode(dst[:0], src, Limits{}); return err },
+			"pool":    func() error { _, err := Decode(dst[:0], src, Limits{}); return err },
+		}
+		for name, run := range paths {
+			for range 3 { // warm-up
+				if err := run(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			allocs := testing.AllocsPerRun(100, func() {
+				if err := run(); err != nil {
+					t.Fatal(err)
+				}
+			})
+			t.Logf("%s %s: %v allocs/op", name, file, allocs)
+			if allocs != 0 {
+				t.Fatalf("%s %s: steady-state allocs/op = %v, want 0", name, file, allocs)
+			}
+		}
 	}
-	allocs := testing.AllocsPerRun(100, func() {
-		if _, err := z.Decode(dst[:0], src, Limits{}); err != nil {
+}
+
+// TestJournaldFixturesShape pins that the journald-shaped fixtures really are
+// single-segment frames that carry a content size, so the benchmark measures
+// what ZSTD_compress emits.
+func TestJournaldFixturesShape(t *testing.T) {
+	for _, file := range []string{"journald300.l3.zst", "journald4k.l3.zst"} {
+		src := readFixture(t, file)
+		h, _, err := parseFrameHeader(src[4:])
+		if err != nil {
 			t.Fatal(err)
 		}
-	})
-	t.Logf("Decoder.Decode into reused buffer, syslog8k.l3: %v allocs/op", allocs)
-	if allocs > 1 {
-		t.Fatalf("steady-state allocs/op = %v, want <= 1", allocs)
+		if !h.single || h.fcs < 0 {
+			t.Fatalf("%s: single=%v fcs=%d, want single-segment with content size", file, h.single, h.fcs)
+		}
 	}
 }
 

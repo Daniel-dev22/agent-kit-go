@@ -48,6 +48,22 @@ func syslogText(n int, seed uint64) []byte {
 	return b.Bytes()[:n]
 }
 
+// skewedBytes is 'n' bytes drawn from a steeply skewed 40-symbol alphabet with
+// no long repeats: entropy about 3 bits per byte, so the CLI emits Huffman
+// literals and few sequences (unlike random1m, which is raw blocks).
+func skewedBytes(n int, seed uint64) []byte {
+	r := rand.New(rand.NewPCG(seed, 0xb17))
+	out := make([]byte, n)
+	for i := range out {
+		k := 0
+		for k < 39 && r.IntN(100) < 62 {
+			k++
+		}
+		out[i] = byte('A' + k)
+	}
+	return out
+}
+
 func main() {
 	random := make([]byte, 1<<20)
 	r := rand.New(rand.NewPCG(7, 11))
@@ -93,8 +109,17 @@ func main() {
 	longRepeat := bytes.Repeat(random, 3)
 	inputs["longrepeat"] = longRepeat
 	inputs["syslog300"] = inputs["syslog8k"][:300] // journal-field-sized object
+	inputs["syslog4k"] = inputs["syslog8k"][:4<<10]
+	inputs["skewed256k"] = skewedBytes(256<<10, 5)
 	extJobs := []job{
 		{name: "syslog300.l3", input: "syslog300", args: []string{"-3"}, pipe: true},
+		// journald calls ZSTD_compress on an object of known size: one
+		// single-segment frame WITH a content size. Compress from a file (not
+		// piped) so the CLI writes the same header.
+		{name: "journald300.l3", input: "syslog300", args: []string{"-3"}},
+		{name: "journald4k.l3", input: "syslog4k", args: []string{"-3"}},
+		// Huffman-compressed literals dominate: isolates the literal bit reader.
+		{name: "literals256k.l3", input: "skewed256k", args: []string{"-3"}},
 		{name: "longrepeat.long27", input: "longrepeat", args: []string{"--long=27", "-3"}, pipe: true},
 		{name: "syslog200k.fast3", input: "syslog200k", args: []string{"--fast=3"}},
 		{name: "syslog200k.ultra22", input: "syslog200k", args: []string{"--ultra", "-22"}},

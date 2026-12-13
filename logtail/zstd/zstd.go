@@ -86,7 +86,8 @@ var decoderPool = sync.Pool{New: func() any { return new(decoder) }}
 // Decoder owns its decoder state (about 150 KiB) instead of borrowing one from
 // a sync.Pool that the garbage collector may empty, so a single goroutine that
 // decodes many small frames (the journal reader) allocates it once. It is not
-// safe for concurrent use.
+// safe for concurrent use. The zero value is ready to use and allocates its
+// state on the first data frame and keeps it from then on.
 type Decoder struct{ d *decoder }
 
 // NewDecoder returns a Decoder with its state allocated.
@@ -95,7 +96,9 @@ func NewDecoder() *Decoder { return &Decoder{d: new(decoder)} }
 // Decode has the semantics of the package-level Decode.
 func (z *Decoder) Decode(dst, src []byte, lim Limits) ([]byte, error) {
 	out, err := decode(&z.d, dst, src, lim)
-	z.d.lit = nil
+	if z.d != nil { // a zero-value Decoder allocates lazily and fails before a data frame leaves it nil
+		z.d.lit = nil
+	}
 	return out, err
 }
 

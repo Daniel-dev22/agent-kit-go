@@ -225,7 +225,7 @@ func (d *decoder) sequences(out, src []byte) ([]byte, error) {
 			// offset beyond the window BEFORE it becomes an int, which would go
 			// negative on a 32-bit GOARCH and slip past the guards below.
 			o := int64(ov) - 3
-			if o > d.windowSize || o > math.MaxInt32 {
+			if o > d.windowSize || o > math.MaxInt {
 				return nil, ErrCorrupt
 			}
 			off = int(o)
