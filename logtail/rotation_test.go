@@ -213,7 +213,11 @@ func TestMaxLineTruncated(t *testing.T) {
 	path, state := filepath.Join(dir, "syslog"), filepath.Join(dir, "state.json")
 	tl := seedTailer(t, path, state, func(c *Config) { c.MaxLineBytes = 8 })
 
-	appendTo(t, path, "xxxxxxxxxxxxxxxxxxxx")
+	appendTo(t, path, strings.Repeat("x", 20))
+	if got := pollAck(t, tl); got != nil {
+		t.Fatalf("unterminated line must not emit yet, got %v", got)
+	}
+	appendTo(t, path, "\n")
 	b, err := tl.Poll()
 	if err != nil || b == nil {
 		t.Fatalf("poll: %v %v", b, err)
@@ -223,6 +227,9 @@ func TestMaxLineTruncated(t *testing.T) {
 	}
 	if !b.Lines[0].Truncated {
 		t.Fatal("over-long line must be marked Truncated")
+	}
+	if len(b.Lines[0].Text) != 8 {
+		t.Fatalf("Text len=%d, want 8", len(b.Lines[0].Text))
 	}
 	if err := tl.Ack(b); err != nil {
 		t.Fatal(err)

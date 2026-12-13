@@ -26,6 +26,9 @@ type srcState struct {
 	Offset   int64  `json:"offset"`
 	TailLen  int    `json:"tail_len"`
 	TailHash uint64 `json:"tail_hash"`
+	// Drained marks a cursor whose file was rotated or deleted and read to its
+	// end with no successor: a later file at Path is new content, not a gap.
+	Drained bool `json:"drained,omitempty"`
 }
 
 type stateFile struct {
@@ -72,7 +75,9 @@ func writeState(path string, st stateFile) error {
 	if err != nil {
 		return err
 	}
-	return storage.AtomicWriteJSON(path, raw)
+	// Durable: the parent directory is fsynced too, so the rename itself
+	// survives power loss and the cursor can never roll back to an older one.
+	return storage.AtomicWriteJSONDurable(path, raw)
 }
 
 func hashTail(b []byte) uint64 {

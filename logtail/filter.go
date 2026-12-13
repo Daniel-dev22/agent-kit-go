@@ -43,50 +43,82 @@ const (
 	dropSeverity
 )
 
+// Drop reasons, the keys of Stats.DroppedByReason.
+const (
+	ReasonProgram      = "program"
+	ReasonSeverity     = "severity"
+	ReasonRate         = "rate"
+	ReasonRateSecurity = "rate_security"
+)
+
+// bucket is a token bucket refilled by elapsed time, so the admitted rate is
+// rate lines per second whatever the poll interval is.
+type bucket struct {
+	rate, burst, tokens float64
+	last                time.Time
+	has                 bool
+}
+
+func newBucket(rate float64, burst int) bucket {
+	return bucket{rate: rate, burst: float64(burst), tokens: float64(burst)}
+}
+
+func (b *bucket) refill(now time.Time) {
+	if b.rate <= 0 {
+		return
+	}
+	if b.has {
+		if d := now.Sub(b.last).Seconds(); d > 0 { // a clock step back adds nothing
+			b.tokens += d * b.rate
+			if b.tokens > b.burst {
+				b.tokens = b.burst
+			}
+		}
+	}
+	b.last, b.has = now, true
+}
+
+func (b *bucket) take() bool {
+	if b.rate <= 0 {
+		return true
+	}
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
+	return true
+}
+
 // filter holds the pre-queue policy. Dropped lines still advance the cursor:
 // the cursor tracks what was consumed, not what was queued.
 type filter struct {
-	classify  Classifier
-	min       Severity
-	drop      map[string]struct{}
-	collapse  bool
-	rate      float64 // lines per second, 0 = unlimited
-	burst     float64
-	exemptSec bool
-	tokens    float64
-	last      time.Time
-	hasLast   bool
+	classify Classifier
+	min      Severity
+	drop     map[string]struct{}
+	collapse bool
+	normal   bucket // node-wide cap for non-security sources
+	security bucket // separate, higher cap for Security sources
 }
 
 func newFilter(cfg Config) *filter {
 	f := &filter{
-		classify:  cfg.Classify,
-		min:       cfg.MinSeverity,
-		drop:      make(map[string]struct{}, len(cfg.DropPrograms)),
-		collapse:  cfg.CollapseRepeats,
-		rate:      cfg.RatePerSec,
-		burst:     float64(cfg.RateBurst),
-		exemptSec: cfg.RateExemptSecurity,
+		classify: cfg.Classify,
+		min:      cfg.MinSeverity,
+		drop:     make(map[string]struct{}, len(cfg.DropPrograms)),
+		collapse: cfg.CollapseRepeats,
+		normal:   newBucket(cfg.RatePerSec, cfg.RateBurst),
+		security: newBucket(cfg.RateSecurityPerSec, cfg.RateSecurityBurst),
 	}
 	for _, p := range cfg.DropPrograms {
 		f.drop[p] = struct{}{}
 	}
-	f.tokens = f.burst
 	return f
 }
 
-// refill advances the per-node token bucket. Called once per Poll.
+// refill advances both buckets. Called once per Poll.
 func (f *filter) refill(now time.Time) {
-	if f.rate <= 0 {
-		return
-	}
-	if f.hasLast {
-		f.tokens += now.Sub(f.last).Seconds() * f.rate
-		if f.tokens > f.burst {
-			f.tokens = f.burst
-		}
-	}
-	f.last, f.hasLast = now, true
+	f.normal.refill(now)
+	f.security.refill(now)
 }
 
 // admit classifies a line and applies the program drop list and the severity
@@ -108,15 +140,12 @@ func (f *filter) admit(src SourceConfig, line []byte) (Info, verdict) {
 	return info, keep
 }
 
-// takeToken spends one token of the per-node rate cap. Over-cap lines are
-// dropped and counted, never queued: the cap bounds ingest under a flood.
+// takeToken spends one token of the matching cap. Security lines draw only on
+// the security bucket, so a flood in one class cannot starve the other. An
+// over-cap line is dropped by the caller, which counts it.
 func (f *filter) takeToken(security bool) bool {
-	if f.rate <= 0 || (security && f.exemptSec) {
-		return true
+	if security {
+		return f.security.take()
 	}
-	if f.tokens < 1 {
-		return false
-	}
-	f.tokens--
-	return true
+	return f.normal.take()
 }

@@ -129,6 +129,19 @@ func CopyToFileAtomic(ctx context.Context, r io.Reader, dst string, h hash.Hash)
 // AtomicWriteJSON writes payload to dst via tmp+rename, with fsync. Used by the
 // manifest writer and the chunk-stage bitmap sidecar.
 func AtomicWriteJSON(dst string, payload []byte) error {
+	return atomicWriteJSON(dst, payload, false)
+}
+
+// AtomicWriteJSONDurable is AtomicWriteJSON plus an fsync of the parent
+// directory after the rename, so the new name itself survives power loss and a
+// cursor can never roll back to its predecessor. It costs one extra fsync per
+// write, which is why it is a separate function: AtomicWriteJSON's callers (the
+// per-chunk bitmap sidecar, manifests) keep their measured cost unchanged.
+func AtomicWriteJSONDurable(dst string, payload []byte) error {
+	return atomicWriteJSON(dst, payload, true)
+}
+
+func atomicWriteJSON(dst string, payload []byte, syncDir bool) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
@@ -152,7 +165,13 @@ func AtomicWriteJSON(dst string, payload []byte) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmpPath, dst)
+	if err := os.Rename(tmpPath, dst); err != nil {
+		return err
+	}
+	if syncDir {
+		syncParentDir(dst)
+	}
+	return nil
 }
 
 // MoveAtomic renames src → dst, creating dst's parent dir if needed. Used by

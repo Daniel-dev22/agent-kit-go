@@ -38,6 +38,13 @@ func itoaTest(i int) string {
 	return string(b)
 }
 
+// fakeClock is the injected Config.Now: rate buckets refill only when a test
+// advances it, so every assertion is independent of wall time.
+type fakeClock struct{ t time.Time }
+
+func (c *fakeClock) now() time.Time          { return c.t }
+func (c *fakeClock) advance(d time.Duration) { c.t = c.t.Add(d) }
+
 // A failed Ack must leave the batch outstanding: the next Poll redelivers the
 // same batch without reading, and a retry after the fault clears commits it.
 func TestAckFailureRedelivery(t *testing.T) {
@@ -257,8 +264,9 @@ func TestRateCapFlood(t *testing.T) {
 	if len(b.Lines) != 10 {
 		t.Fatalf("delivered %d lines, want exactly 10", len(b.Lines))
 	}
-	if n := tl.Stats().DroppedRate; n != 990 {
-		t.Fatalf("DroppedRate=%d, want 990", n)
+	s := tl.Stats()
+	if s.DroppedRate != 990 || s.DroppedByReason[ReasonRate] != 990 || s.DroppedBySource["syslog"] != 990 {
+		t.Fatalf("DroppedRate=%d byReason=%d bySource=%d, want 990 each", s.DroppedRate, s.DroppedByReason[ReasonRate], s.DroppedBySource["syslog"])
 	}
 	if err := tl.Ack(b); err != nil {
 		t.Fatal(err)
@@ -274,11 +282,12 @@ func TestRateCapFlood(t *testing.T) {
 	}
 }
 
-// Security sources skip the node rate cap; ordinary sources stay capped.
-func TestRateExemptSecurity(t *testing.T) {
+// Security sources draw on their own bucket (default 4x the ordinary rate), so a
+// flood on ordinary sources cannot starve security lines and vice versa.
+func TestSecurityBucketSeparate(t *testing.T) {
 	dir := t.TempDir()
 	path, authPath := filepath.Join(dir, "syslog"), filepath.Join(dir, "auth.log")
-	now := time.Unix(1_700_000_000, 0)
+	clk := &fakeClock{t: time.Unix(1_700_000_000, 0)}
 	appendTo(t, path, "seed\n")
 	appendTo(t, authPath, "seed\n")
 	tl, err := New(Config{
@@ -287,10 +296,10 @@ func TestRateExemptSecurity(t *testing.T) {
 			{Name: "syslog", Path: path},
 			{Name: "auth", Path: authPath, Security: true},
 		},
-		RatePerSec:         1,
-		RateBurst:          1,
-		RateExemptSecurity: true,
-		Now:                func() time.Time { return now },
+		RatePerSec:   10,
+		RateBurst:    10,
+		PollInterval: time.Second,
+		Now:          clk.now,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -301,7 +310,7 @@ func TestRateExemptSecurity(t *testing.T) {
 	}
 
 	var sys, aud strings.Builder
-	for i := range 50 {
+	for i := range 100 {
 		sys.WriteString("s" + itoaTest(i) + "\n")
 		aud.WriteString("a" + itoaTest(i) + "\n")
 	}
@@ -315,11 +324,121 @@ func TestRateExemptSecurity(t *testing.T) {
 	for _, l := range b.Lines {
 		counts[l.Source]++
 	}
-	if counts["auth"] != 50 || counts["syslog"] != 1 {
-		t.Fatalf("delivered auth=%d syslog=%d, want 50/1", counts["auth"], counts["syslog"])
+	if counts["syslog"] != 10 || counts["auth"] != 40 {
+		t.Fatalf("delivered syslog=%d auth=%d, want 10/40", counts["syslog"], counts["auth"])
+	}
+	s := tl.Stats()
+	if s.DroppedRate != 90 || s.DroppedRateSecurity != 60 {
+		t.Fatalf("DroppedRate=%d DroppedRateSecurity=%d, want 90/60", s.DroppedRate, s.DroppedRateSecurity)
+	}
+	if s.DroppedBySource["syslog"] != 90 || s.DroppedBySource["auth"] != 60 {
+		t.Fatalf("DroppedBySource=%v, want syslog 90 auth 60", s.DroppedBySource)
+	}
+	if s.DroppedByReason[ReasonRate] != 90 || s.DroppedByReason[ReasonRateSecurity] != 60 {
+		t.Fatalf("DroppedByReason=%v, want rate 90 rate_security 60", s.DroppedByReason)
 	}
 	if err := tl.Ack(b); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Buckets refill by elapsed time x rate, capped at burst: 10s at 50/s refills
+// exactly 500 tokens, not one more or less.
+func TestRateRefillsByElapsedTime(t *testing.T) {
+	dir := t.TempDir()
+	path, state := filepath.Join(dir, "syslog"), filepath.Join(dir, "state.json")
+	clk := &fakeClock{t: time.Unix(1_700_000_000, 0)}
+	mut := func(c *Config) {
+		c.RatePerSec = 50
+		c.PollInterval = 10 * time.Second
+		c.Now = clk.now
+	}
+	appendTo(t, path, "seed\n")
+	tl := newTailer(t, state, path, mut)
+	if got := pollAck(t, tl); got != nil {
+		t.Fatalf("seed poll returned %v", got)
+	}
+
+	var sb strings.Builder
+	for i := range 1000 {
+		sb.WriteString("a" + itoaTest(i) + "\n")
+	}
+	appendTo(t, path, sb.String())
+	b, err := tl.Poll()
+	if err != nil || b == nil || len(b.Lines) != 500 {
+		t.Fatalf("cycle 1 poll: %v %v, want exactly 500 lines", b, err)
+	}
+	if err := tl.Ack(b); err != nil {
+		t.Fatal(err)
+	}
+
+	clk.advance(10 * time.Second)
+	sb.Reset()
+	for i := range 1000 {
+		sb.WriteString("b" + itoaTest(i) + "\n")
+	}
+	appendTo(t, path, sb.String())
+	b, err = tl.Poll()
+	if err != nil || b == nil || len(b.Lines) != 500 {
+		t.Fatalf("cycle 2 poll: %v %v, want exactly 500 lines after 10s refill", b, err)
+	}
+	if err := tl.Ack(b); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRateConfigNeedsBurstOrInterval(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "syslog")
+	appendTo(t, path, "seed\n")
+	src := []SourceConfig{{Name: "syslog", Path: path}}
+	if _, err := New(Config{StatePath: filepath.Join(dir, "state.json"), Sources: src, RatePerSec: 10}); err == nil {
+		t.Fatal("RatePerSec without RateBurst or PollInterval must fail")
+	}
+	tl, err := New(Config{StatePath: filepath.Join(dir, "state2.json"), Sources: src, RatePerSec: 10, PollInterval: time.Second})
+	if err != nil {
+		t.Fatalf("RatePerSec with PollInterval must succeed: %v", err)
+	}
+	t.Cleanup(func() { _ = tl.Close() })
+}
+
+// Stats must return copies of its maps: a caller mutating the result must not
+// change what a later Stats call reports.
+func TestStatsMapsAreCopies(t *testing.T) {
+	dir := t.TempDir()
+	path, state := filepath.Join(dir, "syslog"), filepath.Join(dir, "state.json")
+	clk := &fakeClock{t: time.Unix(1_700_000_000, 0)}
+	mut := func(c *Config) {
+		c.RatePerSec = 10
+		c.RateBurst = 10
+		c.Now = clk.now
+	}
+	appendTo(t, path, "seed\n")
+	tl := newTailer(t, state, path, mut)
+	if got := pollAck(t, tl); got != nil {
+		t.Fatalf("seed poll returned %v", got)
+	}
+	var sb strings.Builder
+	for i := range 100 {
+		sb.WriteString("a" + itoaTest(i) + "\n")
+	}
+	appendTo(t, path, sb.String())
+	b, err := tl.Poll()
+	if err != nil || b == nil {
+		t.Fatalf("poll: %v %v", b, err)
+	}
+	if err := tl.Ack(b); err != nil {
+		t.Fatal(err)
+	}
+
+	first := tl.Stats()
+	want, wantReason := first.DroppedBySource["syslog"], first.DroppedByReason[ReasonRate]
+	first.DroppedBySource["syslog"] = 9999
+	first.DroppedByReason[ReasonRate] = 9999
+	second := tl.Stats()
+	if second.DroppedBySource["syslog"] != want || second.DroppedByReason[ReasonRate] != wantReason {
+		t.Fatalf("caller mutation leaked into Stats: bySource=%d byReason=%d, want %d/%d",
+			second.DroppedBySource["syslog"], second.DroppedByReason[ReasonRate], want, wantReason)
 	}
 }
 

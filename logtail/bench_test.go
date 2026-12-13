@@ -134,3 +134,134 @@ func BenchmarkNaiveRereadBaseline(b *testing.B) {
 		b.Fatal("no lines")
 	}
 }
+
+// BenchmarkInMemoryOffsetBaseline is the log-api pattern with no durability: an
+// int64 offset held in memory; each cycle stats the file and reads only the bytes
+// past the offset. No state file and no fsync, so it is the floor the durable
+// cursor (BenchmarkPollAppend200) is measured against.
+func BenchmarkInMemoryOffsetBaseline(b *testing.B) {
+	path, _ := benchFile(b)
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_RDWR, 0o644)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer f.Close()
+	st, err := os.Stat(path)
+	if err != nil {
+		b.Fatal(err)
+	}
+	offset := st.Size()
+	chunk := []byte(strings.Repeat(benchLine, 200))
+	buf := make([]byte, len(chunk))
+	lines := 0
+	count := func(int64, []byte) { lines++ }
+	b.ReportAllocs()
+	b.SetBytes(int64(len(chunk)))
+	var cpu int64
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		if _, err := f.Write(chunk); err != nil {
+			b.Fatal(err)
+		}
+		b.StartTimer()
+		c0 := cpuNanos(b)
+		fi, err := os.Stat(path)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if n := fi.Size() - offset; n != int64(len(buf)) {
+			b.Fatalf("appended %d bytes, want %d", n, len(buf))
+		}
+		if _, err := f.ReadAt(buf, offset); err != nil {
+			b.Fatal(err)
+		}
+		lines = 0
+		feedComplete(buf, offset, count)
+		offset += int64(len(buf))
+		cpu += cpuNanos(b) - c0
+		if lines != 200 {
+			b.Fatalf("framed %d lines, want 200", lines)
+		}
+	}
+	b.ReportMetric(float64(cpu)/float64(b.N), "cpu-ns/op")
+}
+
+// BenchmarkRestartLogapiReread is log-api on a restart: with no cursor it opens
+// the 5 MiB file, reads only the last 1 MiB window, aligns to a line boundary and
+// frames that window. The cost of restarting without durable state.
+func BenchmarkRestartLogapiReread(b *testing.B) {
+	path, _ := benchFile(b)
+	const window = 1 << 20
+	buf := make([]byte, window)
+	lines := 0
+	count := func(int64, []byte) { lines++ }
+	b.ReportAllocs()
+	b.SetBytes(window)
+	var cpu int64
+	for i := 0; i < b.N; i++ {
+		c0 := cpuNanos(b)
+		f, err := os.Open(path)
+		if err != nil {
+			b.Fatal(err)
+		}
+		fi, err := f.Stat()
+		if err != nil {
+			f.Close()
+			b.Fatal(err)
+		}
+		from := fi.Size() - window
+		if _, err := f.ReadAt(buf, from); err != nil {
+			f.Close()
+			b.Fatal(err)
+		}
+		f.Close()
+		aligned := alignToLine(buf, from)
+		lines = 0
+		feedComplete(buf[aligned-from:], aligned, count)
+		cpu += cpuNanos(b) - c0
+		if lines == 0 {
+			b.Fatal("no lines framed")
+		}
+	}
+	b.ReportMetric(float64(cpu)/float64(b.N), "cpu-ns/op")
+}
+
+// BenchmarkRestartLogtailResume is a logtail restart with a durable cursor: the
+// state file is seeded to END once, then each iteration builds a fresh Tailer
+// from it and polls. The resume must read nothing, however big the file is.
+func BenchmarkRestartLogtailResume(b *testing.B) {
+	path, state := benchFile(b)
+	cfg := Config{StatePath: state, Sources: []SourceConfig{{Name: "syslog", Path: path}}}
+	seed, err := New(cfg)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if _, err := seed.Poll(); err != nil {
+		b.Fatal(err)
+	}
+	if err := seed.Close(); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	var cpu int64
+	for i := 0; i < b.N; i++ {
+		c0 := cpuNanos(b)
+		tl, err := New(cfg)
+		if err != nil {
+			b.Fatal(err)
+		}
+		bt, err := tl.Poll()
+		if err != nil || bt != nil {
+			b.Fatal("resume produced work", err)
+		}
+		if n := tl.Stats().BytesRead; n != 0 {
+			b.Fatalf("resume read %d bytes", n)
+		}
+		if err := tl.Close(); err != nil {
+			b.Fatal(err)
+		}
+		cpu += cpuNanos(b) - c0
+	}
+	b.ReportMetric(float64(cpu)/float64(b.N), "cpu-ns/op")
+}

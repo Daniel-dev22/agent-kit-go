@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"strconv"
 	"sync"
@@ -41,7 +42,8 @@ type SourceConfig struct {
 	// Name keys the durable cursor; it must be unique and stable across restarts.
 	Name string
 	Path string
-	// Security marks a source (auth.log) that bypasses the severity floor.
+	// Security marks a source (auth.log) that bypasses the severity floor and
+	// draws on its own, separate rate bucket.
 	Security bool
 }
 
@@ -58,23 +60,39 @@ type Config struct {
 	DropPrograms    []string
 	CollapseRepeats bool
 
-	// RatePerSec caps lines admitted per second for the whole node (0 = no cap);
-	// RateBurst is the bucket size (default ceil(RatePerSec)). Over-cap lines are
-	// dropped and counted. RateExemptSecurity lets Security sources skip the cap.
-	RatePerSec         float64
-	RateBurst          int
-	RateExemptSecurity bool
+	// PollInterval is how often the caller polls. It sizes the default rate
+	// bursts (rate x interval); it is required when a rate cap is set without
+	// an explicit burst.
+	PollInterval time.Duration
+	// RatePerSec caps lines admitted per second across non-security sources
+	// (0 = no cap); RateBurst is the bucket size. The buckets refill by elapsed
+	// time, so the admitted rate does not depend on the poll interval. They
+	// start full after a restart (in-memory by design: a cap is a flood bound,
+	// not an entitlement).
+	RatePerSec float64
+	RateBurst  int
+	// RateSecurityPerSec/RateSecurityBurst are the separate, higher cap for
+	// Security sources, so a syslog flood cannot starve auth.log and an auth
+	// flood is still bounded. Default: 4 x RatePerSec when RatePerSec is set.
+	RateSecurityPerSec float64
+	RateSecurityBurst  int
 
 	// ReplayCapBytes bounds how much unread backlog is read after a long
 	// downtime; older bytes are skipped (counted) to a line boundary. Default 8 MiB.
 	ReplayCapBytes int64
 	// MaxReadBytes bounds the bytes read per source per Poll. Default 1 MiB.
 	MaxReadBytes int64
-	// MaxLineBytes bounds a line with no newline; longer is emitted Truncated. Default 64 KiB.
+	// MaxLineBytes bounds a line: a longer one is emitted once, Truncated, and
+	// the rest of it skipped. Default 64 KiB.
 	MaxLineBytes int
 	// RotatedSuffixes locate a rotated file by its saved inode after a restart.
 	// Default {".1"}.
 	RotatedSuffixes []string
+	// RotateGrace is how long a rotated or deleted file is kept open after it
+	// reaches EOF, so lines the writer appends before it reopens the new path
+	// (logrotate's HUP) are still delivered. It ends early once the new file
+	// has data. Default 30 s.
+	RotateGrace time.Duration
 
 	Now func() time.Time
 }
@@ -89,7 +107,9 @@ type Line struct {
 	Offset int64
 	Text   []byte
 	// Repeat is 1 for a single line, N when N consecutive identical lines collapsed.
-	Repeat    uint32
+	Repeat uint32
+	// Truncated marks a line longer than MaxLineBytes: Text is its first
+	// MaxLineBytes and the remainder was skipped.
 	Truncated bool
 }
 
@@ -120,31 +140,53 @@ type Batch struct {
 // Stats are cumulative counters, for the drop counters P2 reports and for the
 // op-count assertions.
 type Stats struct {
-	// BytesRead counts bytes preadd for lines. TailBytesRead counts the small
+	// BytesRead counts bytes pread for lines. TailBytesRead counts the small
 	// fingerprint and alignment probes; it is separate so BytesRead can be
 	// asserted equal to bytes appended.
-	BytesRead, TailBytesRead                     uint64
-	LinesRead, LinesEmitted                      uint64
-	DroppedProgram, DroppedSeverity, DroppedRate uint64
-	Collapsed                                    uint64
-	DroppedByProgram                             map[string]uint64
-	Truncations, Rotations, RotationGaps         uint64
-	ReplayCapped, SkippedBytes                   uint64
-	Redeliveries, StateWrites, StateWriteErrors  uint64
-	StateResets                                  uint64
+	BytesRead, TailBytesRead uint64
+	LinesRead, LinesEmitted  uint64
+	// Drop counters. DroppedRate is the node-wide cap, DroppedRateSecurity the
+	// separate security cap; DroppedBySource and DroppedByReason break every
+	// drop down so no loss is silent.
+	DroppedProgram, DroppedSeverity, DroppedRate, DroppedRateSecurity uint64
+	Collapsed                                                         uint64
+	DroppedByProgram                                                  map[string]uint64
+	DroppedBySource                                                   map[string]uint64
+	DroppedByReason                                                   map[string]uint64
+	// Truncations are files that shrank; RotationGaps are bytes that may be
+	// lost (the saved file was gone, or a live file was replaced under us).
+	Truncations, Rotations, RotationGaps uint64
+	ReplayCapped, SkippedBytes           uint64
+	LongLines                            uint64
+	Redeliveries, StateWrites            uint64
+	StateWriteErrors, StateResets        uint64
 }
 
 type reader struct {
-	f       *os.File
-	dev     uint64
-	ino     uint64
-	readOff int64
-	carry   []byte
-	rotated bool
+	f   *os.File
+	dev uint64
+	ino uint64
+	// readOff is the next byte to pread. pendStart is the offset of the first
+	// byte not yet part of an emitted line: the committed cursor, always on a
+	// line boundary. carry holds [pendStart, readOff) when it is a partial
+	// line, or its first MaxLineBytes while skipping an over-long one.
+	readOff   int64
+	pendStart int64
+	carry     []byte
+	skipping  bool
+	// tailLen/tailSum fingerprint the bytes ending at readOff, to notice a live
+	// file that was truncated and regrown between polls.
+	tailLen    int
+	tailSum    uint64
+	rotated    bool
+	lastGrowth time.Time
 }
 
-// committed is the offset of the first byte not yet framed into a complete line.
-func (r *reader) committed() int64 { return r.readOff - int64(len(r.carry)) }
+func (r *reader) committed() int64 { return r.pendStart }
+
+func (r *reader) reset() {
+	r.readOff, r.pendStart, r.carry, r.skipping, r.tailLen = 0, 0, nil, false, 0
+}
 
 type source struct {
 	cfg       SourceConfig
@@ -188,14 +230,33 @@ func New(cfg Config) (*Tailer, error) {
 	if len(cfg.RotatedSuffixes) == 0 {
 		cfg.RotatedSuffixes = []string{".1"}
 	}
+	if cfg.RotateGrace <= 0 {
+		cfg.RotateGrace = 30 * time.Second
+	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	if cfg.RatePerSec > 0 && cfg.RateBurst <= 0 {
-		cfg.RateBurst = int(cfg.RatePerSec) + 1
+	if cfg.RatePerSec > 0 {
+		if cfg.RateSecurityPerSec <= 0 {
+			cfg.RateSecurityPerSec = 4 * cfg.RatePerSec
+		}
+		var err error
+		if cfg.RateBurst, err = burstFor(cfg.RateBurst, cfg.RatePerSec, cfg.PollInterval); err != nil {
+			return nil, err
+		}
+		if cfg.RateSecurityBurst <= 0 && cfg.PollInterval <= 0 {
+			// An explicit RateBurst with no interval: scale it by the same
+			// factor as the rate rather than guess an interval.
+			cfg.RateSecurityBurst = int(math.Ceil(float64(cfg.RateBurst) * cfg.RateSecurityPerSec / cfg.RatePerSec))
+		}
+		if cfg.RateSecurityBurst, err = burstFor(cfg.RateSecurityBurst, cfg.RateSecurityPerSec, cfg.PollInterval); err != nil {
+			return nil, err
+		}
 	}
 	t := &Tailer{cfg: cfg, f: newFilter(cfg)}
 	t.stats.DroppedByProgram = map[string]uint64{}
+	t.stats.DroppedBySource = map[string]uint64{}
+	t.stats.DroppedByReason = map[string]uint64{}
 	seen := make(map[string]struct{}, len(cfg.Sources))
 	for _, sc := range cfg.Sources {
 		if sc.Name == "" || sc.Path == "" {
@@ -218,6 +279,19 @@ func New(cfg Config) (*Tailer, error) {
 	return t, nil
 }
 
+// burstFor picks the bucket size: an explicit burst, else rate x PollInterval
+// (at least one poll's worth), else an error: guessing the interval is how a
+// 50 lines/s cap silently became 5.
+func burstFor(burst int, rate float64, interval time.Duration) (int, error) {
+	if burst > 0 {
+		return burst, nil
+	}
+	if interval <= 0 {
+		return 0, errors.New("logtail: a rate cap needs RateBurst or PollInterval")
+	}
+	return max(1, int(math.Ceil(rate*interval.Seconds()))), nil
+}
+
 // Poll returns the next batch, or nil when there is nothing to deliver. When a
 // batch is outstanding (not yet acknowledged) Poll returns it again without
 // reading. A non-nil batch may accompany an error from another source.
@@ -231,12 +305,13 @@ func (t *Tailer) Poll() (*Batch, error) {
 		t.stats.Redeliveries++
 		return t.out, nil
 	}
-	t.f.refill(t.cfg.Now())
+	now := t.cfg.Now()
+	t.f.refill(now)
 	b := &Batch{}
 	var errs []error
 	for _, s := range t.srcs {
 		s.runIdx, s.runKey = -1, nil
-		if err := t.pollSource(s, b); err != nil {
+		if err := t.pollSource(s, b, now); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -278,11 +353,18 @@ func (t *Tailer) Stats() Stats {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	s := t.stats
-	s.DroppedByProgram = make(map[string]uint64, len(t.stats.DroppedByProgram))
-	for k, v := range t.stats.DroppedByProgram {
-		s.DroppedByProgram[k] = v
-	}
+	s.DroppedByProgram = cloneCounts(t.stats.DroppedByProgram)
+	s.DroppedBySource = cloneCounts(t.stats.DroppedBySource)
+	s.DroppedByReason = cloneCounts(t.stats.DroppedByReason)
 	return s
+}
+
+func cloneCounts(m map[string]uint64) map[string]uint64 {
+	out := make(map[string]uint64, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
 }
 
 // Close releases every open file. The durable cursor is untouched.
@@ -314,32 +396,41 @@ func (t *Tailer) commitLocked(cs []commit) error {
 	return nil
 }
 
-func (t *Tailer) pollSource(s *source, b *Batch) error {
+func (t *Tailer) pollSource(s *source, b *Batch, now time.Time) error {
 	if len(s.rd) == 0 {
-		if err := t.openSource(s); err != nil {
+		if err := t.openSource(s, now); err != nil {
 			return err
 		}
 		if len(s.rd) == 0 {
 			return nil
 		}
-	} else if err := t.checkRotation(s); err != nil {
+	} else if err := t.checkRotation(s, now); err != nil {
 		return err
 	}
 	budget := t.cfg.MaxReadBytes
 	var rerr error
 	for len(s.rd) > 0 {
 		r := s.rd[0]
-		eof, err := t.readReader(s, r, &budget, b)
+		// Look at the new file BEFORE draining the old one: if the writer
+		// appends to the old file between the two steps we must not close past
+		// an unread line, and the order guarantees a close only follows a
+		// drain that began after the new file already had data.
+		newGrew := r.rotated && len(s.rd) > 1 && t.grew(s.rd[1])
+		eof, nr, err := t.readReader(s, r, &budget, b)
 		if err != nil {
 			rerr = err
 			break
 		}
 		if r.rotated && eof {
-			// The rotated file will not grow: its partial last line is final.
-			t.flushCarry(s, r, b)
-			_ = r.f.Close()
-			s.rd = s.rd[1:]
-			continue
+			if nr > 0 {
+				r.lastGrowth = now
+			}
+			// Keep the rotated file open until the writer has moved on: the new
+			// file has data (it reopened), or nothing arrived for RotateGrace.
+			if newGrew || now.Sub(r.lastGrowth) >= t.cfg.RotateGrace {
+				t.retire(s, r, b)
+				continue
+			}
 		}
 		break
 	}
@@ -351,12 +442,38 @@ func (t *Tailer) pollSource(s *source, b *Batch) error {
 	return rerr
 }
 
+// grew reports whether a reader's file has bytes it has not read yet.
+func (t *Tailer) grew(r *reader) bool {
+	fi, err := r.f.Stat()
+	return err == nil && fi.Size() > r.readOff
+}
+
+// retire closes a rotated reader that has been drained. With no successor
+// (the file was deleted and not recreated) it records Drained, so a file that
+// shows up later at this path is read from 0 and is not reported as a gap.
+func (t *Tailer) retire(s *source, r *reader, b *Batch) {
+	t.flushCarry(s, r, b)
+	if len(s.rd) == 1 {
+		n, sum, read, err := readTail(r.f, r.committed())
+		if err != nil {
+			n, sum, read = 0, 0, 0
+		}
+		t.stats.TailBytesRead += uint64(read)
+		b.commits = append(b.commits, commit{name: s.cfg.Name, st: srcState{
+			Path: s.cfg.Path, Dev: r.dev, Inode: r.ino, Offset: r.committed(),
+			TailLen: n, TailHash: sum, Drained: true,
+		}})
+	}
+	_ = r.f.Close()
+	s.rd = s.rd[1:]
+}
+
 // snapshot appends a commit when the source's committed cursor differs from the
 // durable one. The identity/offset test comes first so an idle source costs no
 // fingerprint read.
 func (t *Tailer) snapshot(s *source, r *reader, b *Batch) error {
 	off := r.committed()
-	if cur, ok := t.state.Sources[s.cfg.Name]; ok && cur.Path == s.cfg.Path &&
+	if cur, ok := t.state.Sources[s.cfg.Name]; ok && cur.Path == s.cfg.Path && !cur.Drained &&
 		cur.Dev == r.dev && cur.Inode == r.ino && cur.Offset == off {
 		return nil
 	}
@@ -378,11 +495,22 @@ func ids(fi os.FileInfo) (dev, ino uint64) {
 	return 0, 0
 }
 
+// setTail fingerprints the bytes ending at the reader's offset, so the live
+// path can later tell a regrown file from the one it was reading.
+func (t *Tailer) setTail(r *reader) {
+	n, sum, read, err := readTail(r.f, r.readOff)
+	t.stats.TailBytesRead += uint64(read)
+	if err != nil {
+		n = 0
+	}
+	r.tailLen, r.tailSum = n, sum
+}
+
 // openSource opens a source for the first time in this process and decides
 // where it resumes: the end of the file on the first-ever run, the saved cursor
 // on a restart, and (when the inode changed while down) the rotated file's
 // unread tail followed by the new file.
-func (t *Tailer) openSource(s *source) error {
+func (t *Tailer) openSource(s *source, now time.Time) error {
 	st, have := t.state.Sources[s.cfg.Name]
 	have = have && st.Path == s.cfg.Path
 	f, err := os.Open(s.cfg.Path)
@@ -417,22 +545,27 @@ func (t *Tailer) openSource(s *source) error {
 			off = 0
 		}
 		live.readOff = t.capStart(f, off, size)
+	case st.Drained:
+		// The previous file was drained and had no successor: this one is new.
+		live.readOff = t.capStart(f, 0, size)
 	default:
 		t.stats.Rotations++
-		if old := t.findRotated(s, st); old != nil {
+		if old := t.findRotated(s, st, now); old != nil {
 			s.rd = append(s.rd, old)
 		} else {
 			t.stats.RotationGaps++
 		}
 		live.readOff = t.capStart(f, 0, size)
 	}
+	live.pendStart = live.readOff
+	t.setTail(live)
 	s.rd = append(s.rd, live)
 	return nil
 }
 
 // findRotated locates the file the saved cursor refers to, now renamed to
 // path+suffix, by inode, and verifies it still ends with the committed tail.
-func (t *Tailer) findRotated(s *source, st srcState) *reader {
+func (t *Tailer) findRotated(s *source, st srcState, now time.Time) *reader {
 	for _, suf := range t.cfg.RotatedSuffixes {
 		f, err := os.Open(s.cfg.Path + suf)
 		if err != nil {
@@ -442,8 +575,10 @@ func (t *Tailer) findRotated(s *source, st srcState) *reader {
 		if err == nil {
 			dev, ino := ids(fi)
 			if dev == st.Dev && ino == st.Inode && st.Offset <= fi.Size() && t.tailMatches(f, st) {
-				return &reader{f: f, dev: dev, ino: ino, rotated: true,
-					readOff: t.capStart(f, st.Offset, fi.Size())}
+				off := t.capStart(f, st.Offset, fi.Size())
+				r := &reader{f: f, dev: dev, ino: ino, rotated: true, readOff: off, pendStart: off, lastGrowth: now}
+				t.setTail(r)
+				return r
 			}
 		}
 		_ = f.Close()
@@ -479,19 +614,27 @@ func (t *Tailer) capStart(f *os.File, off, size int64) int64 {
 }
 
 // checkRotation notices that the path now names a different file than the live
-// reader holds, and queues the new file behind the old one so the old file's
-// remaining tail is drained once.
-func (t *Tailer) checkRotation(s *source) error {
+// reader holds, or no file at all, and marks the live reader rotated. The old
+// file stays open to be drained (see RotateGrace); the new file, once it
+// exists, is queued behind it.
+func (t *Tailer) checkRotation(s *source, now time.Time) error {
 	cur := s.rd[len(s.rd)-1]
-	if cur.rotated {
-		return nil
+	if cur.rotated && len(s.rd) > 1 {
+		return nil // successor already queued
 	}
 	pfi, err := os.Stat(s.cfg.Path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil // mid-rotation: keep draining the old file until the new one exists
-	}
-	if err != nil {
+	missing := errors.Is(err, fs.ErrNotExist)
+	if err != nil && !missing {
 		return fmt.Errorf("logtail: stat %s: %w", s.cfg.Name, err)
+	}
+	if missing {
+		if !cur.rotated {
+			// Renamed or deleted: the writer may still hold the old file open,
+			// so keep draining it until the grace ends or the new file appears.
+			cur.rotated, cur.lastGrowth = true, now
+			t.stats.Rotations++
+		}
+		return nil
 	}
 	if dev, ino := ids(pfi); dev == cur.dev && ino == cur.ino {
 		return nil
@@ -509,64 +652,129 @@ func (t *Tailer) checkRotation(s *source) error {
 		return fmt.Errorf("logtail: stat %s: %w", s.cfg.Name, err)
 	}
 	dev, ino := ids(fi)
-	cur.rotated = true
-	t.stats.Rotations++
-	s.rd = append(s.rd, &reader{f: f, dev: dev, ino: ino, readOff: t.capStart(f, 0, fi.Size())})
+	if !cur.rotated {
+		cur.rotated, cur.lastGrowth = true, now
+		t.stats.Rotations++
+	}
+	off := t.capStart(f, 0, fi.Size())
+	nr := &reader{f: f, dev: dev, ino: ino, readOff: off, pendStart: off}
+	t.setTail(nr)
+	s.rd = append(s.rd, nr)
 	return nil
 }
 
+// liveTailMatches checks, with one small pread, that the bytes ending at the
+// reader's offset are still the ones it read. A mismatch means the file was
+// truncated and regrown past our offset between polls.
+func (t *Tailer) liveTailMatches(r *reader) bool {
+	if r.tailLen == 0 {
+		return true
+	}
+	buf := make([]byte, r.tailLen)
+	if _, err := r.f.ReadAt(buf, r.readOff-int64(r.tailLen)); err != nil {
+		return true // an I/O error is not evidence of replacement
+	}
+	t.stats.TailBytesRead += uint64(r.tailLen)
+	return hashTail(buf) == r.tailSum
+}
+
 // readReader reads the bytes appended since the last Poll (bounded by budget),
-// frames them into lines and filters. It returns whether the reader is at EOF.
-func (t *Tailer) readReader(s *source, r *reader, budget *int64, b *Batch) (bool, error) {
+// frames them into lines and filters. It returns whether the reader is at EOF
+// and how many bytes it read.
+func (t *Tailer) readReader(s *source, r *reader, budget *int64, b *Batch) (bool, int, error) {
 	fi, err := r.f.Stat()
 	if err != nil {
-		return false, fmt.Errorf("logtail: fstat %s: %w", s.cfg.Name, err)
+		return false, 0, fmt.Errorf("logtail: fstat %s: %w", s.cfg.Name, err)
 	}
 	size := fi.Size()
-	if size < r.readOff {
+	switch {
+	case size < r.readOff:
 		// copytruncate: the file shrank under us, so start over from 0.
 		t.stats.Truncations++
-		r.readOff, r.carry = 0, nil
+		r.reset()
+	case size > r.readOff && !t.liveTailMatches(r):
+		// Truncated and regrown past our offset: what we hold is not this file.
+		t.stats.RotationGaps++
+		r.reset()
 	}
 	n := size - r.readOff
 	if n > *budget {
 		n = *budget
 	}
-	if n > 0 {
-		buf := make([]byte, len(r.carry)+int(n))
-		copy(buf, r.carry)
-		nr, err := r.f.ReadAt(buf[len(r.carry):], r.readOff)
-		if err != nil && !errors.Is(err, io.EOF) {
-			return false, fmt.Errorf("logtail: read %s: %w", s.cfg.Name, err)
+	if n <= 0 {
+		return r.readOff >= size, 0, nil
+	}
+	buf := make([]byte, len(r.carry)+int(n))
+	copy(buf, r.carry)
+	nr, err := r.f.ReadAt(buf[len(r.carry):], r.readOff)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return false, 0, fmt.Errorf("logtail: read %s: %w", s.cfg.Name, err)
+	}
+	buf = buf[:len(r.carry)+nr]
+	t.stats.BytesRead += uint64(nr)
+	chunkBase := r.readOff
+	r.readOff += int64(nr)
+	*budget -= int64(nr)
+	chunk := buf[len(r.carry):]
+	if tl := min(tailBytes, len(chunk)); tl > 0 {
+		r.tailLen, r.tailSum = tl, hashTail(chunk[len(chunk)-tl:])
+	}
+
+	if r.skipping {
+		i := bytes.IndexByte(chunk, '\n')
+		if i < 0 {
+			return r.readOff >= size, nr, nil // still inside the over-long line
 		}
-		buf = buf[:len(r.carry)+nr]
-		t.stats.BytesRead += uint64(nr)
-		base := r.readOff - int64(len(r.carry))
-		r.readOff += int64(nr)
-		*budget -= int64(nr)
-		consumed := feedComplete(buf, base, func(off int64, line []byte) {
-			t.emit(s, r, off, line, false, b)
-		})
-		rest := buf[consumed:]
-		if len(rest) > t.cfg.MaxLineBytes {
-			t.emit(s, r, base+int64(consumed), rest, true, b)
-			rest = nil
+		// The line ended: emit its head once, flagged, and resume after it.
+		t.stats.LongLines++
+		t.emit(s, r, r.pendStart, r.carry, true, b)
+		r.carry, r.skipping = nil, false
+		r.pendStart = chunkBase + int64(i) + 1
+		buf, chunk = chunk[i+1:], chunk[i+1:]
+	}
+	base := r.pendStart
+	consumed := feedComplete(buf, base, func(off int64, line []byte) {
+		if len(line) > t.cfg.MaxLineBytes {
+			// A complete line inside one read can be over-long too.
+			t.stats.LongLines++
+			t.emit(s, r, off, line[:t.cfg.MaxLineBytes], true, b)
+			return
 		}
+		t.emit(s, r, off, line, false, b)
+	})
+	r.pendStart = base + int64(consumed)
+	rest := buf[consumed:]
+	if len(rest) > t.cfg.MaxLineBytes {
+		// Over-long line still open: hold only its head, keep the cursor at the
+		// line start, and discard the rest until its newline arrives.
+		r.carry, r.skipping = bytes.Clone(rest[:t.cfg.MaxLineBytes]), true
+	} else {
 		r.carry = bytes.Clone(rest)
 	}
-	return r.readOff >= size, nil
+	return r.readOff >= size, nr, nil
 }
 
+// flushCarry emits the partial last line of a file that will not grow.
 func (t *Tailer) flushCarry(s *source, r *reader, b *Batch) {
-	if len(r.carry) == 0 {
+	if len(r.carry) == 0 && !r.skipping {
 		return
 	}
-	t.emit(s, r, r.committed(), r.carry, false, b)
-	r.carry = nil
+	if r.skipping {
+		t.stats.LongLines++
+	}
+	t.emit(s, r, r.pendStart, r.carry, r.skipping, b)
+	r.carry, r.skipping = nil, false
+	r.pendStart = r.readOff
+}
+
+func (t *Tailer) drop(src, reason string) {
+	t.stats.DroppedBySource[src]++
+	t.stats.DroppedByReason[reason]++
 }
 
 // emit applies the pre-queue filter: program drop list, severity floor, repeat
-// collapse, then the per-node rate cap. Every drop is counted.
+// collapse, then the rate cap of the line's class. Every drop is counted by
+// reason and by source.
 func (t *Tailer) emit(s *source, r *reader, off int64, line []byte, truncated bool, b *Batch) {
 	t.stats.LinesRead++
 	info, v := t.f.admit(s.cfg, line)
@@ -574,9 +782,11 @@ func (t *Tailer) emit(s *source, r *reader, off int64, line []byte, truncated bo
 	case dropProgram:
 		t.stats.DroppedProgram++
 		t.stats.DroppedByProgram[info.Program]++
+		t.drop(s.cfg.Name, ReasonProgram)
 		return
 	case dropSeverity:
 		t.stats.DroppedSeverity++
+		t.drop(s.cfg.Name, ReasonSeverity)
 		return
 	}
 	if t.f.collapse && s.runIdx >= 0 && bytes.Equal(s.runKey, info.Key) {
@@ -585,7 +795,13 @@ func (t *Tailer) emit(s *source, r *reader, off int64, line []byte, truncated bo
 		return
 	}
 	if !t.f.takeToken(s.cfg.Security) {
-		t.stats.DroppedRate++
+		if s.cfg.Security {
+			t.stats.DroppedRateSecurity++
+			t.drop(s.cfg.Name, ReasonRateSecurity)
+		} else {
+			t.stats.DroppedRate++
+			t.drop(s.cfg.Name, ReasonRate)
+		}
 		return
 	}
 	b.Lines = append(b.Lines, Line{
