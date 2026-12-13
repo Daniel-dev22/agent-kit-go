@@ -206,6 +206,15 @@ func (q *Queue) drainOnce(ctx context.Context, send Sender) (int, error) {
 			q.cfg.OnDead(d)
 		}
 	}
+	if q.cfg.OnAck != nil {
+		out := AckOutcome{Accepted: *ack.Accepted, Duplicate: *ack.Duplicate, Dead: dead}
+		for _, rj := range ack.Rejected {
+			if rj.Retryable {
+				out.Held = append(out.Held, rj)
+			}
+		}
+		q.cfg.OnAck(out)
+	}
 	if len(keep) > 0 {
 		return len(del), fmt.Errorf("blobqueue: %d items rejected as retryable", len(keep))
 	}
