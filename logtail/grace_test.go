@@ -81,9 +81,20 @@ func TestDeletedThenRecreatedAcrossRestart(t *testing.T) {
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
+	// First Poll notices the path is gone and starts the grace; only a LATER Poll
+	// past RotateGrace retires the file and commits Drained. Advancing the clock
+	// before the first Poll leaves the file un-retired at Close, and then whether
+	// the recreated file counts a gap depends on whether the filesystem reuses
+	// the old inode number (the intermittent failure).
+	if got := pollAck(t, tl); got != nil {
+		t.Fatalf("deleted file with no successor must not emit, got %v", got)
+	}
 	clock.advance(31 * time.Second)
 	if got := pollAck(t, tl); got != nil {
 		t.Fatalf("deleted file with no successor must not emit, got %v", got)
+	}
+	if n := tl.Stats().GraceTimeouts; n != 1 {
+		t.Fatalf("GraceTimeouts=%d, want 1 (retired by timeout)", n)
 	}
 	_ = tl.Close()
 
