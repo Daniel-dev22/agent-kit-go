@@ -26,6 +26,7 @@ import (
 	"io/fs"
 	"math"
 	"os"
+	"slices"
 	"strconv"
 	"sync"
 	"syscall"
@@ -116,17 +117,29 @@ type Line struct {
 	// Truncated marks a line longer than MaxLineBytes: Text is its first
 	// MaxLineBytes and the remainder was skipped.
 	Truncated bool
+	// Gen is the generation of the file the line came from: a per-source
+	// number, strictly increasing and persisted with the cursor, assigned each
+	// time a file is first seen. An inode number the filesystem hands to a
+	// later file therefore never repeats an ID. 0 only for a file whose cursor
+	// was saved before generations existed.
+	Gen uint64
 }
 
 // ID is stable across restarts and rotation: it is derived from the file
-// identity and the line's offset, not from the path or a counter.
+// identity, the file's generation and the line's offset, not from the path.
+// The format is hex "dev-inode-offset", plus "-gen" when Gen is not 0; the
+// first three fields are unchanged from the format that had no generation.
 func (l Line) ID() string {
-	var buf [48]byte
+	var buf [72]byte
 	b := strconv.AppendUint(buf[:0], l.Dev, 16)
 	b = append(b, '-')
 	b = strconv.AppendUint(b, l.Inode, 16)
 	b = append(b, '-')
 	b = strconv.AppendUint(b, uint64(l.Offset), 16)
+	if l.Gen != 0 {
+		b = append(b, '-')
+		b = strconv.AppendUint(b, l.Gen, 16)
+	}
 	return string(b)
 }
 
@@ -164,8 +177,12 @@ type Stats struct {
 	// did not move to the new file within RotateGrace: lines it appends to the
 	// old file afterwards are lost, so each one is a possible gap.
 	GraceTimeouts uint64
-	// Truncations are files that shrank; RotationGaps are bytes that may be
-	// lost (the saved file was gone, or a live file was replaced under us).
+	// Truncations are files that shrank. RotationGaps counts EVENTS, not bytes,
+	// each one a place where lines may have been lost: a saved or queued file
+	// that could not be found after a restart, a live file replaced or
+	// truncated-and-regrown under us, or a rotation that moved the file we were
+	// reading further than the configured suffixes reach (an intermediate file
+	// was never opened).
 	Truncations, Rotations, RotationGaps uint64
 	ReplayCapped, SkippedBytes           uint64
 	LongLines                            uint64
@@ -191,6 +208,7 @@ type reader struct {
 	tailSum    uint64
 	rotated    bool
 	lastGrowth time.Time
+	gen        uint64
 }
 
 func (r *reader) committed() int64 { return r.pendStart }
@@ -205,6 +223,32 @@ type source struct {
 	sawAbsent bool
 	runKey    []byte
 	runIdx    int
+	// lastGen is the highest generation this source has handed out or loaded.
+	lastGen uint64
+}
+
+// nextGen returns a generation above every one the source has used. It is
+// seeded from the clock so that it also stays above any generation a lost or
+// reset state file once held.
+func (s *source) nextGen(now time.Time) uint64 {
+	g := max(uint64(now.UnixNano()), s.lastGen+1)
+	s.lastGen = g
+	return g
+}
+
+// noteGen records a generation loaded from state.
+func (s *source) noteGen(g uint64) { s.lastGen = max(s.lastGen, g) }
+
+// pending lists the files queued behind rd[0], oldest first; nil when none.
+func (s *source) pending() []pendRef {
+	if len(s.rd) < 2 {
+		return nil
+	}
+	out := make([]pendRef, 0, len(s.rd)-1)
+	for _, r := range s.rd[1:] {
+		out = append(out, pendRef{Dev: r.dev, Inode: r.ino, Gen: r.gen})
+	}
+	return out
 }
 
 // Tailer tails a set of files. It is safe for concurrent use, but Poll and Ack
@@ -320,7 +364,20 @@ func (t *Tailer) Poll() (*Batch, error) {
 	}
 	if t.out != nil {
 		t.stats.Redeliveries++
-		return t.out, nil
+		// Nothing is read while a batch is outstanding, but the path is still
+		// watched: a rotation that goes unobserved here can be overtaken by the
+		// next one, and the file in between would never be opened.
+		now := t.cfg.Now()
+		var errs []error
+		for _, s := range t.srcs {
+			if len(s.rd) == 0 {
+				continue
+			}
+			if err := t.checkRotation(s, now); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		return t.out, errors.Join(errs...)
 	}
 	now := t.cfg.Now()
 	t.f.refill(now)
@@ -486,7 +543,7 @@ func (t *Tailer) retire(s *source, r *reader, b *Batch) {
 		t.stats.TailBytesRead += uint64(read)
 		b.commits = append(b.commits, commit{name: s.cfg.Name, st: srcState{
 			Path: s.cfg.Path, Dev: r.dev, Inode: r.ino, Offset: r.committed(),
-			TailLen: n, TailHash: sum, Drained: true,
+			TailLen: n, TailHash: sum, Drained: true, Gen: r.gen,
 		}})
 	}
 	_ = r.f.Close()
@@ -498,8 +555,10 @@ func (t *Tailer) retire(s *source, r *reader, b *Batch) {
 // fingerprint read.
 func (t *Tailer) snapshot(s *source, r *reader, b *Batch) error {
 	off := r.committed()
+	pend := s.pending()
 	if cur, ok := t.state.Sources[s.cfg.Name]; ok && cur.Path == s.cfg.Path && !cur.Drained &&
-		cur.Dev == r.dev && cur.Inode == r.ino && cur.Offset == off {
+		cur.Dev == r.dev && cur.Inode == r.ino && cur.Offset == off && cur.Gen == r.gen &&
+		slices.Equal(cur.Pending, pend) {
 		return nil
 	}
 	n, sum, read, err := readTail(r.f, off)
@@ -509,6 +568,7 @@ func (t *Tailer) snapshot(s *source, r *reader, b *Batch) error {
 	t.stats.TailBytesRead += uint64(read)
 	b.commits = append(b.commits, commit{name: s.cfg.Name, st: srcState{
 		Path: s.cfg.Path, Dev: r.dev, Inode: r.ino, Offset: off, TailLen: n, TailHash: sum,
+		Gen: r.gen, Pending: pend,
 	}})
 	return nil
 }
@@ -554,32 +614,43 @@ func (t *Tailer) openSource(s *source, now time.Time) error {
 	dev, ino := ids(fi)
 	size := fi.Size()
 	live := &reader{f: f, dev: dev, ino: ino}
+	if have {
+		s.noteGen(st.Gen)
+		for _, p := range st.Pending {
+			s.noteGen(p.Gen)
+		}
+	}
 	switch {
 	case !have:
 		// First ever run seeks to END so history never floods; a file that
 		// appeared after we started is new content and is read from 0.
+		live.gen = s.nextGen(now)
 		if s.sawAbsent {
 			live.readOff = t.capStart(f, 0, size)
 		} else {
 			live.readOff = size
 		}
 	case st.Dev == dev && st.Inode == ino:
+		live.gen = st.Gen
 		off := st.Offset
-		if off > size || !t.tailMatches(f, st) {
+		switch {
+		case off > size:
 			t.stats.Truncations++
+			off = 0
+		case !t.tailMatches(f, st):
+			// Same inode, same or larger size, different bytes: not a shrink but
+			// a truncate-and-regrow, which is a possible gap like the live case.
+			t.stats.RotationGaps++
 			off = 0
 		}
 		live.readOff = t.capStart(f, off, size)
 	case st.Drained:
 		// The previous file was drained and had no successor: this one is new.
+		live.gen = s.nextGen(now)
 		live.readOff = t.capStart(f, 0, size)
 	default:
 		t.stats.Rotations++
-		if old := t.findRotated(s, st, now); old != nil {
-			s.rd = append(s.rd, old)
-		} else {
-			t.stats.RotationGaps++
-		}
+		live.gen = t.restoreChain(s, st, live, now)
 		live.readOff = t.capStart(f, 0, size)
 	}
 	live.pendStart = live.readOff
@@ -588,9 +659,35 @@ func (t *Tailer) openSource(s *source, now time.Time) error {
 	return nil
 }
 
-// findRotated locates the file the saved cursor refers to, now renamed to
-// path+suffix, by inode, and verifies it still ends with the committed tail.
-func (t *Tailer) findRotated(s *source, st srcState, now time.Time) *reader {
+// restoreChain queues, oldest first, every file that was unread at the saved
+// cursor: the cursor's own file (read from its committed offset), then each
+// file that was queued behind it (read from its start). Each is located by
+// inode among path+suffix; one that cannot be found is a counted RotationGap.
+// The queue stops at the file now live at the path, whose generation is
+// returned (a fresh one when it is not a file the state knew).
+func (t *Tailer) restoreChain(s *source, st srcState, live *reader, now time.Time) uint64 {
+	if old := t.findRotated(s, st.Dev, st.Inode, st.Gen, &st, now); old != nil {
+		s.rd = append(s.rd, old)
+	} else {
+		t.stats.RotationGaps++
+	}
+	for _, p := range st.Pending {
+		if p.Dev == live.dev && p.Inode == live.ino {
+			return p.Gen
+		}
+		if r := t.findRotated(s, p.Dev, p.Inode, p.Gen, nil, now); r != nil {
+			s.rd = append(s.rd, r)
+		} else {
+			t.stats.RotationGaps++
+		}
+	}
+	return s.nextGen(now)
+}
+
+// findRotated locates a file now renamed to path+suffix by inode. With verify
+// set it must still end with the committed tail and is read from the committed
+// offset; without it the file was never read and starts at 0.
+func (t *Tailer) findRotated(s *source, dev, ino, gen uint64, verify *srcState, now time.Time) *reader {
 	for _, suf := range t.cfg.RotatedSuffixes {
 		f, err := os.Open(s.cfg.Path + suf)
 		if err != nil {
@@ -598,10 +695,14 @@ func (t *Tailer) findRotated(s *source, st srcState, now time.Time) *reader {
 		}
 		fi, err := f.Stat()
 		if err == nil {
-			dev, ino := ids(fi)
-			if dev == st.Dev && ino == st.Inode && st.Offset <= fi.Size() && t.tailMatches(f, st) {
-				off := t.capStart(f, st.Offset, fi.Size())
-				r := &reader{f: f, dev: dev, ino: ino, rotated: true, readOff: off, pendStart: off, lastGrowth: now}
+			d, i := ids(fi)
+			if d == dev && i == ino && (verify == nil || (verify.Offset <= fi.Size() && t.tailMatches(f, *verify))) {
+				var from int64
+				if verify != nil {
+					from = verify.Offset
+				}
+				off := t.capStart(f, from, fi.Size())
+				r := &reader{f: f, dev: d, ino: i, rotated: true, readOff: off, pendStart: off, lastGrowth: now, gen: gen}
 				t.setTail(r)
 				return r
 			}
@@ -678,11 +779,36 @@ func (t *Tailer) checkRotation(s *source, now time.Time) error {
 		cur.rotated, cur.lastGrowth = true, now
 		t.stats.Rotations++
 	}
+	if t.skippedRotation(s, cur, dev, ino) {
+		t.stats.RotationGaps++
+	}
 	off := t.capStart(f, 0, fi.Size())
-	nr := &reader{f: f, dev: dev, ino: ino, readOff: off, pendStart: off}
+	nr := &reader{f: f, dev: dev, ino: ino, readOff: off, pendStart: off, gen: s.nextGen(now)}
 	t.setTail(nr)
 	s.rd = append(s.rd, nr)
 	return nil
+}
+
+// skippedRotation reports whether the file at the path was rotated past the
+// one we hold. A single rotation leaves cur at the FIRST configured suffix that
+// exists; if that file is some other one, it is a file rotated out after cur
+// that we never opened, and it is lost (cur itself, still held open, may sit
+// further along). A cur that is simply gone (deleted) leaves no suffix file,
+// so it is not counted; a stale leftover suffix file with cur deleted is a
+// false positive, which is the safe direction.
+func (t *Tailer) skippedRotation(s *source, cur *reader, liveDev, liveIno uint64) bool {
+	for _, suf := range t.cfg.RotatedSuffixes {
+		fi, err := os.Stat(s.cfg.Path + suf)
+		if err != nil {
+			continue
+		}
+		d, i := ids(fi)
+		if d == liveDev && i == liveIno {
+			continue
+		}
+		return d != cur.dev || i != cur.ino
+	}
+	return false
 }
 
 // liveTailMatches checks, with one small pread, that the bytes ending at the
@@ -738,8 +864,13 @@ func (t *Tailer) readReader(s *source, r *reader, budget *int64, b *Batch) (bool
 	r.readOff += int64(nr)
 	*budget -= int64(nr)
 	chunk := buf[len(r.carry):]
-	if tl := min(tailBytes, len(chunk)); tl > 0 {
-		r.tailLen, r.tailSum = tl, hashTail(chunk[len(chunk)-tl:])
+	if len(chunk) >= tailBytes {
+		r.tailLen, r.tailSum = tailBytes, hashTail(chunk[len(chunk)-tailBytes:])
+	} else if len(chunk) > 0 {
+		// A short read: the chunk alone is too little to tell this file from a
+		// regrown one, so fingerprint the file's bytes ending at readOff (the
+		// same span setTail covers), not just the chunk.
+		t.setTail(r)
 	}
 
 	if r.skipping {
@@ -829,7 +960,7 @@ func (t *Tailer) emit(s *source, r *reader, off int64, line []byte, truncated bo
 	}
 	b.Lines = append(b.Lines, Line{
 		Source: s.cfg.Name, Dev: r.dev, Inode: r.ino, Offset: off,
-		Text: line, Repeat: 1, Truncated: truncated,
+		Text: line, Repeat: 1, Truncated: truncated, Gen: r.gen,
 	})
 	s.runIdx, s.runKey = len(b.Lines)-1, info.Key
 	t.stats.LinesEmitted++

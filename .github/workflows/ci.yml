@@ -39,3 +39,12 @@ jobs:
       # commit rather than replaying a cached "ok" from an earlier one.
       - name: Test
         run: go test -race -count=1 ./...
+
+      # The zstd decoder narrows uint32 offsets to int; on a 32-bit GOARCH an
+      # unguarded narrowing goes negative. amd64 never exercises that path.
+      - name: Test zstd on 32-bit
+        run: CGO_ENABLED=0 GOARCH=386 go test -count=1 ./logtail/zstd/...
+
+      # -fuzzminimizetime=0s: minimising a crash can outlast -fuzztime.
+      - name: Fuzz zstd
+        run: go test ./logtail/zstd -run '^$' -fuzz=FuzzDecode -fuzztime=30s -fuzzminimizetime=0s
