@@ -29,6 +29,22 @@ type srcState struct {
 	// Drained marks a cursor whose file was rotated or deleted and read to its
 	// end with no successor: a later file at Path is new content, not a gap.
 	Drained bool `json:"drained,omitempty"`
+	// Gen is the file's generation (see Line.Gen). Absent in state written
+	// before generations existed: such a file keeps generation 0, so the IDs
+	// already emitted for it stay valid.
+	Gen uint64 `json:"gen,omitempty"`
+	// Pending names the files queued behind the committed one (rotated while
+	// this one was still being drained, oldest first, the live file last), so a
+	// restart reads every one of them instead of only the saved cursor's file.
+	Pending []pendRef `json:"pending,omitempty"`
+}
+
+// pendRef identifies a file queued behind the committed one. It carries no
+// offset: a queued file has not been read, so it is read from its start.
+type pendRef struct {
+	Dev   uint64 `json:"dev"`
+	Inode uint64 `json:"inode"`
+	Gen   uint64 `json:"gen,omitempty"`
 }
 
 type stateFile struct {

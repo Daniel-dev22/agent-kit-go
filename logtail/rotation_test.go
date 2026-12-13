@@ -257,7 +257,7 @@ func TestLineIDStableAcrossRestart(t *testing.T) {
 	if id2 := b2.Lines[0].ID(); id2 != id1 {
 		t.Fatalf("ID changed across restart: %q -> %q", id1, id2)
 	}
-	if !regexp.MustCompile(`^[0-9a-f]+-[0-9a-f]+-[0-9a-f]+$`).MatchString(id1) {
+	if !regexp.MustCompile(`^[0-9a-f]+-[0-9a-f]+-[0-9a-f]+(-[0-9a-f]+)?$`).MatchString(id1) {
 		t.Fatalf("ID %q has unexpected shape", id1)
 	}
 }

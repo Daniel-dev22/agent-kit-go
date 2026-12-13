@@ -102,8 +102,26 @@ func (z *Decoder) Decode(dst, src []byte, lim Limits) ([]byte, error) {
 	return out, err
 }
 
+// DecodePrefix decodes the start of src: it stops once at least n bytes have
+// been appended to dst (at the next sequence or block boundary, so the result
+// may run past n) and reports truncated=true if it stopped before the end of
+// the input. A frame whose declared content size exceeds Limits.MaxOutput is
+// not refused up front, since the rest is never produced; MaxOutput still bounds
+// what is. With n <= 0 it is Decode. The result starts with the same bytes
+// Decode returns.
+func (z *Decoder) DecodePrefix(dst, src []byte, n int, lim Limits) (out []byte, truncated bool, err error) {
+	out, truncated, err = decodeFrames(&z.d, dst, src, lim.withDefaults(), n)
+	if z.d != nil {
+		z.d.lit = nil
+	}
+	if err != nil {
+		return dst, false, err
+	}
+	return out, truncated, nil
+}
+
 func decode(dp **decoder, dst, src []byte, lim Limits) ([]byte, error) {
-	out, err := decodeFrames(dp, dst, src, lim.withDefaults())
+	out, _, err := decodeFrames(dp, dst, src, lim.withDefaults(), 0)
 	if err != nil {
 		return dst, err
 	}
@@ -122,42 +140,42 @@ func fill(buf []byte, b byte) {
 	}
 }
 
-func decodeFrames(dp **decoder, dst, src []byte, lim Limits) ([]byte, error) {
+func decodeFrames(dp **decoder, dst, src []byte, lim Limits, stop int) ([]byte, bool, error) {
 	out := dst
 	base := len(dst)
 	frames := 0
 	if len(src) == 0 {
-		return nil, ErrCorrupt
+		return nil, false, ErrCorrupt
 	}
 	for len(src) > 0 {
 		if len(src) < 4 {
-			return nil, ErrCorrupt
+			return nil, false, ErrCorrupt
 		}
 		magic := binary.LittleEndian.Uint32(src)
 		if magic&skippableMask == skippableBase {
 			if len(src) < 8 {
-				return nil, ErrCorrupt
+				return nil, false, ErrCorrupt
 			}
 			n := uint64(binary.LittleEndian.Uint32(src[4:]))
 			if n > uint64(len(src)-8) {
-				return nil, ErrCorrupt
+				return nil, false, ErrCorrupt
 			}
 			src = src[8+n:]
 			continue
 		}
 		if magic != frameMagic {
-			return nil, ErrCorrupt
+			return nil, false, ErrCorrupt
 		}
 		h, hl, err := parseFrameHeader(src[4:])
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		src = src[4+hl:]
 		if !h.single && h.windowSize > lim.MaxWindow {
-			return nil, ErrWindowTooLarge
+			return nil, false, ErrWindowTooLarge
 		}
-		if h.fcs >= 0 && h.fcs > lim.MaxOutput-int64(len(out)-base) {
-			return nil, ErrOutputTooLarge
+		if stop <= 0 && h.fcs >= 0 && h.fcs > lim.MaxOutput-int64(len(out)-base) {
+			return nil, false, ErrOutputTooLarge
 		}
 		if *dp == nil {
 			*dp = decoderPool.Get().(*decoder)
@@ -165,14 +183,19 @@ func decodeFrames(dp **decoder, dst, src []byte, lim Limits) ([]byte, error) {
 		d := *dp
 		d.maxOut = lim.MaxOutput
 		d.base = base
+		d.stop, d.stopped = stop, false
 		out, src, err = d.frame(out, src, &h)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		frames++
+		if d.stopped {
+			d.stop = 0
+			return out, true, nil
+		}
 	}
 	if frames == 0 {
-		return nil, ErrCorrupt // only skippable frames: nothing was decoded
+		return nil, false, ErrCorrupt // only skippable frames: nothing was decoded
 	}
-	return out, nil
+	return out, false, nil
 }

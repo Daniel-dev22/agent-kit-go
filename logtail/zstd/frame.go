@@ -20,6 +20,11 @@ type decoder struct {
 	maxOut int64
 	base   int // len(dst) when Decode started; MaxOutput counts from here
 
+	// stop, when positive, ends the decode as soon as that many bytes have been
+	// produced (DecodePrefix); stopped records that it did.
+	stop    int
+	stopped bool
+
 	frameStart int
 	windowSize int64
 	blockMax   int
@@ -163,6 +168,12 @@ func (d *decoder) frame(out, src []byte, h *frameHeader) ([]byte, []byte, error)
 			src = src[size:]
 		default:
 			return nil, nil, ErrCorrupt
+		}
+		if d.stop > 0 && len(out)-d.base >= d.stop {
+			d.stopped = true
+		}
+		if d.stopped {
+			return out, src, nil
 		}
 		if last {
 			break

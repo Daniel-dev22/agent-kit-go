@@ -15,7 +15,7 @@ import (
 // Regression tests for the review findings. Each one fails on the code before
 // the fix; the finding id is in the test name or comment.
 
-func put64(b []byte, off, v uint64) { binary.LittleEndian.PutUint64(b[off:], v) }
+func put64(b []byte, off, v uint64)     { binary.LittleEndian.PutUint64(b[off:], v) }
 func get64(b []byte, off uint64) uint64 { return binary.LittleEndian.Uint64(b[off:]) }
 
 // chainOffsets walks the entry-array chain of an image.

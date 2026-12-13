@@ -249,7 +249,13 @@ func TestCursorGapAndInvalid(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer j.Close()
-			got := messages(t, j, poll(t, j))
+			b, perr := j.Poll()
+			// R2-L2: an unmatched cursor loses an unknown number of entries, so the
+			// first Poll reports it (ErrCursorInvalid) alongside the batch.
+			if (tc.inv > 0) != errors.Is(perr, ErrCursorInvalid) || (tc.inv == 0 && perr != nil) {
+				t.Fatalf("poll err = %v, want ErrCursorInvalid=%v", perr, tc.inv > 0)
+			}
+			got := messages(t, j, b)
 			if len(got) != tc.wantNumber || got[0] != tc.wantFirst {
 				t.Fatalf("delivered %v", got)
 			}

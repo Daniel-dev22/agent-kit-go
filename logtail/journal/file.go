@@ -24,6 +24,12 @@ const (
 	maxCompressed = 1 << 20 // a compressed data object larger than this is dropped (counted)
 	maxDecoded    = 1 << 20
 
+	// probeSkip bounds how far a failed resume probe looks for a readable entry.
+	probeSkip = 64
+	// maxEntryItems is journald's per-entry field limit (ENTRY_FIELD_COUNT_MAX); an
+	// entry past it is corrupt, and bounds the work and the buffer one entry costs.
+	maxEntryItems = 1024
+
 	cacheMaxEntries = 8192
 	cacheMaxValue   = 1024
 )
@@ -64,6 +70,7 @@ type file struct {
 	zd      *zstd.Decoder // allocated on the first compressed object
 	ebuf    []byte
 	st      *Stats
+	maxName int    // longest wanted field name: a compressed object is name-checked on that prefix
 	itemSz  uint64 // entry-array item size
 	entrySz uint64 // entry-object item size
 }
@@ -80,6 +87,9 @@ func openFile(path string, wanted map[string]int, maxVal int, st *Stats) (*file,
 	}
 	jf := &file{f: f, path: path, wanted: wanted, maxVal: maxVal, st: st,
 		cache: make(map[uint64]cached, 256), scratch: make([]byte, peekBytes), ebuf: make([]byte, entryReadBytes)}
+	for name := range wanted {
+		jf.maxName = max(jf.maxName, len(name))
+	}
 	jf.dev, jf.ino, _ = devIno(fi)
 	if err := jf.refresh(); err != nil {
 		f.Close()
@@ -255,7 +265,29 @@ func (j *file) firstAfter(v uint64, bySeq bool) uint64 {
 		s, r, err := j.key(mid)
 		if err != nil {
 			j.st.ResumeProbeErrors++
-			hi = mid
+			// Decide on the next readable entry instead of treating the bad one as
+			// "greater": that would rewind to the lower half and re-examine it all.
+			p, found := mid+1, false
+			for ; p < hi && p <= mid+probeSkip; p++ {
+				if s, r, err = j.key(p); err == nil {
+					found = true
+					break
+				}
+				j.st.ResumeProbeErrors++
+			}
+			if !found {
+				hi = mid
+				continue
+			}
+			k := r
+			if bySeq {
+				k = s
+			}
+			if k > v {
+				hi = mid
+			} else {
+				lo = p + 1
+			}
 			continue
 		}
 		k := r
@@ -299,8 +331,14 @@ func (j *file) readEntry(i uint64, a *arena, out *Entry) error {
 	if buf[0] != objEntry || size < entryFixedSize || size > maxEntryObject || (size-entryFixedSize)%j.entrySz != 0 {
 		return fmt.Errorf("%w: bad entry object at %d", ErrCorrupt, off)
 	}
+	if (size-entryFixedSize)/j.entrySz > maxEntryItems {
+		return fmt.Errorf("%w: entry object at %d has %d items (limit %d)", ErrCorrupt, off, (size-entryFixedSize)/j.entrySz, maxEntryItems)
+	}
 	if uint64(len(buf)) < size {
-		buf = make([]byte, size)
+		// Grown once and kept: bounded by maxEntryItems, so a wide entry does not
+		// allocate on every read.
+		j.ebuf = make([]byte, size)
+		buf = j.ebuf
 		n, err = j.readAt(buf, off)
 		if err != nil {
 			return err
@@ -406,7 +444,20 @@ func (j *file) field(off uint64) (idx int, val []byte, shared bool, err error) {
 		if j.zd == nil {
 			j.zd = zstd.NewDecoder()
 		}
-		j.dec, err = j.zd.Decode(j.dec[:0], raw, zstd.Limits{MaxOutput: maxDecoded})
+		// Name first: decode only the prefix that can hold a wanted name and its
+		// '=', and pay for the whole object only when the field is wanted.
+		var trunc bool
+		j.dec, trunc, err = j.zd.DecodePrefix(j.dec[:0], raw, j.maxName+1, zstd.Limits{MaxOutput: maxDecoded})
+		j.st.DecodedBytes += uint64(len(j.dec))
+		if err == nil && trunc {
+			if eq := bytes.IndexByte(j.dec, '='); eq < 0 || eq > j.maxName {
+				return j.remember(off, nEntries, -1, nil)
+			} else if _, ok := j.wanted[string(j.dec[:eq])]; !ok {
+				return j.remember(off, nEntries, -1, nil)
+			}
+			j.dec, err = j.zd.Decode(j.dec[:0], raw, zstd.Limits{MaxOutput: maxDecoded})
+			j.st.DecodedBytes += uint64(len(j.dec))
+		}
 		if err != nil {
 			j.st.DecodeErrors++
 			return -1, nil, false, fmt.Errorf("%w: zstd field at %d: %v", ErrCorrupt, off, err)

@@ -14,12 +14,12 @@ type benchCase struct {
 }
 
 var benchCases = []benchCase{
-	{"raw-blocks/random1m.l1", "random1m.l1.zst"}, // incompressible: measures memcpy only
+	{"raw-blocks/random1m.l1", "random1m.l1.zst"},          // incompressible: measures memcpy only
 	{"literal-heavy/skewed256k.l3", "literals256k.l3.zst"}, // Huffman literals dominate
 	{"sequence-heavy/syslog200k.l3", "syslog200k.l3.zst"},
 	{"small-object/syslog8k.l3", "syslog8k.l3.zst"},
 	{"small-object/payload300B.l3", "syslog300.l3.zst"}, // piped: window descriptor, no content size
-	{"journald/obj300B.l3", "journald300.l3.zst"},        // single-segment frame with content size
+	{"journald/obj300B.l3", "journald300.l3.zst"},       // single-segment frame with content size
 	{"journald/obj4k.l3", "journald4k.l3.zst"},
 }
 

@@ -20,7 +20,7 @@ type jfile struct {
 	state         uint8
 	rtBack        func(n int) uint64 // optional backward clock step: subtracted from entry n's realtime
 
-	buf   []byte
+	buf    []byte
 	data   map[string]uint64
 	arrays []arrRef
 	n      int
