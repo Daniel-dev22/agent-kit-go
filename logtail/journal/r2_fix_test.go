@@ -33,7 +33,7 @@ func (b *jfile) writePadded(t testing.TB, path string, size int) {
 func (b *jfile) addWide(msg string, extra []string) {
 	le := binary.LittleEndian
 	body := make([]byte, entryFixedSize-objHeaderSize)
-	le.PutUint64(body[0:], b.seq0+uint64(b.n))
+	le.PutUint64(body[0:], b.seqOf(b.n))
 	le.PutUint64(body[8:], b.rt0+uint64(b.n)*1000)
 	le.PutUint64(body[16:], uint64(b.n)*10)
 	body[24] = 0xAB

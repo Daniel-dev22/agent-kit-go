@@ -20,10 +20,16 @@ type decoder struct {
 	maxOut int64
 	base   int // len(dst) when Decode started; MaxOutput counts from here
 
-	// stop, when positive, ends the decode as soon as that many bytes have been
-	// produced (DecodePrefix); stopped records that it did.
+	// stop, when positive, is the output length (counted from base) at which
+	// the decode asks whether to go on (DecodePrefix, DecodeProbe). With no
+	// probe it ends there; with one, probe sees the output so far exactly once and
+	// a true answer clears stop so the same pass runs to the end. stopped records
+	// that the decode ended early. The check runs at a sequence boundary inside a
+	// block and at a block boundary, never after the last of either: when the
+	// whole input has been decoded there is nothing left to skip.
 	stop    int
 	stopped bool
+	probe   func(prefix []byte) bool
 
 	frameStart int
 	windowSize int64
@@ -108,6 +114,21 @@ func parseFrameHeader(b []byte) (h frameHeader, n int, err error) {
 	return h, n, nil
 }
 
+// prefixDone reports whether a prefix decode ends here: stop bytes have been
+// produced and either there is no probe or it rejects the prefix. It must be
+// called only at a point where more input follows.
+func (d *decoder) prefixDone(out []byte) bool {
+	if d.stop <= 0 || len(out)-d.base < d.stop {
+		return false
+	}
+	if d.probe != nil && d.probe(out[d.base:]) {
+		d.stop = 0
+		return false
+	}
+	d.stopped = true
+	return true
+}
+
 func (d *decoder) room(out []byte, n int) error {
 	if int64(len(out)-d.base)+int64(n) > d.maxOut {
 		return ErrOutputTooLarge
@@ -169,10 +190,7 @@ func (d *decoder) frame(out, src []byte, h *frameHeader) ([]byte, []byte, error)
 		default:
 			return nil, nil, ErrCorrupt
 		}
-		if d.stop > 0 && len(out)-d.base >= d.stop {
-			d.stopped = true
-		}
-		if d.stopped {
+		if d.stopped || (!last && d.prefixDone(out)) {
 			return out, src, nil
 		}
 		if last {

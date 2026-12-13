@@ -277,8 +277,7 @@ func (d *decoder) sequences(out, src []byte) ([]byte, error) {
 			out = append(out, out[start:start+n]...)
 			rem -= n
 		}
-		if d.stop > 0 && i != nseq-1 && len(out)-d.base >= d.stop {
-			d.stopped = true
+		if i != nseq-1 && d.prefixDone(out) {
 			return out, nil
 		}
 	}

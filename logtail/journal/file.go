@@ -21,8 +21,12 @@ const (
 	// (compact 25 fields = 164 B, regular = 464 B) fits in it.
 	entryReadBytes = 1024
 
-	maxCompressed = 1 << 20 // a compressed data object larger than this is dropped (counted)
-	maxDecoded    = 1 << 20
+	maxCompressed = 1 << 20 // a WANTED compressed data object larger than this is dropped (counted)
+	// firstBlockRead covers the frame header and the first block (128 KiB at
+	// most) of a compressed object: the name is checked from that much, and only a
+	// wanted field is read in full.
+	firstBlockRead = 192 << 10
+	maxDecoded     = 1 << 20
 
 	// probeSkip bounds how far a failed resume probe looks for a readable entry.
 	probeSkip = 64
@@ -50,29 +54,32 @@ type arrayRef struct {
 
 // file is one open journal file.
 type file struct {
-	f       *os.File
-	path    string
-	dev     uint64
-	ino     uint64
-	size    int64
-	hdr     header
-	arrays  []arrayRef
-	covered uint64 // entries covered by the array chain so far
-	wanted  map[string]int
-	maxVal  int
-	cache   map[uint64]cached
-	scratch []byte
-	dec     []byte
-	big     []byte // payloads longer than the peek, and compressed payloads
-	seqHex  string // hex of hdr.seqnumID, fixed for the life of the file
-	bootRaw [16]byte
-	bootHex string
-	zd      *zstd.Decoder // allocated on the first compressed object
-	ebuf    []byte
-	st      *Stats
-	maxName int    // longest wanted field name: a compressed object is name-checked on that prefix
-	itemSz  uint64 // entry-array item size
-	entrySz uint64 // entry-object item size
+	f                    *os.File
+	path                 string
+	dev                  uint64
+	ino                  uint64
+	size                 int64
+	hdr                  header
+	arrays               []arrayRef
+	covered              uint64 // entries covered by the array chain so far
+	wanted               map[string]int
+	maxVal               int
+	cache                map[uint64]cached
+	scratch              []byte
+	dec                  []byte
+	big                  []byte // payloads longer than the peek, and compressed payloads
+	seqHex               string // hex of hdr.seqnumID, fixed for the life of the file
+	bootRaw              [16]byte
+	bootHex              string
+	zd                   *zstd.Decoder // allocated on the first compressed object
+	ebuf                 []byte
+	st                   *Stats
+	maxName              int                      // longest wanted field name: a compressed object is name-checked on that prefix
+	keep                 func(prefix []byte) bool // nameWanted, bound once: a method value allocates
+	learn                func(prefix []byte) bool // nameLearn, bound once
+	probed, probedWanted bool
+	itemSz               uint64 // entry-array item size
+	entrySz              uint64 // entry-object item size
 }
 
 func openFile(path string, wanted map[string]int, maxVal int, st *Stats) (*file, error) {
@@ -90,6 +97,7 @@ func openFile(path string, wanted map[string]int, maxVal int, st *Stats) (*file,
 	for name := range wanted {
 		jf.maxName = max(jf.maxName, len(name))
 	}
+	jf.keep, jf.learn = jf.nameWanted, jf.nameLearn
 	jf.dev, jf.ino, _ = devIno(fi)
 	if err := jf.refresh(); err != nil {
 		f.Close()
@@ -433,36 +441,14 @@ func (j *file) field(off uint64) (idx int, val []byte, shared bool, err error) {
 	case oflags&(objFlagXZ|objFlagLZ4) != 0:
 		return -1, nil, false, fmt.Errorf("%w: data object at %d is XZ/LZ4 compressed", ErrUnsupported, off)
 	case oflags&objFlagZstd != 0:
-		if plen > maxCompressed {
-			j.st.FieldsDropped++
-			return -1, nil, false, fmt.Errorf("%w: compressed field of %d bytes", ErrCorrupt, plen)
-		}
-		raw, err := j.payload(off+fixed, plen, buf[min(fixed, uint64(len(buf))):])
+		var unwanted bool
+		payload, unwanted, err = j.zstdPayload(off, fixed, plen, buf)
 		if err != nil {
 			return -1, nil, false, err
 		}
-		if j.zd == nil {
-			j.zd = zstd.NewDecoder()
+		if unwanted {
+			return j.remember(off, nEntries, -1, nil)
 		}
-		// Name first: decode only the prefix that can hold a wanted name and its
-		// '=', and pay for the whole object only when the field is wanted.
-		var trunc bool
-		j.dec, trunc, err = j.zd.DecodePrefix(j.dec[:0], raw, j.maxName+1, zstd.Limits{MaxOutput: maxDecoded})
-		j.st.DecodedBytes += uint64(len(j.dec))
-		if err == nil && trunc {
-			if eq := bytes.IndexByte(j.dec, '='); eq < 0 || eq > j.maxName {
-				return j.remember(off, nEntries, -1, nil)
-			} else if _, ok := j.wanted[string(j.dec[:eq])]; !ok {
-				return j.remember(off, nEntries, -1, nil)
-			}
-			j.dec, err = j.zd.Decode(j.dec[:0], raw, zstd.Limits{MaxOutput: maxDecoded})
-			j.st.DecodedBytes += uint64(len(j.dec))
-		}
-		if err != nil {
-			j.st.DecodeErrors++
-			return -1, nil, false, fmt.Errorf("%w: zstd field at %d: %v", ErrCorrupt, off, err)
-		}
-		payload = j.dec
 	default:
 		have := buf[min(fixed, uint64(len(buf))):]
 		eq := bytes.IndexByte(have, '=')
@@ -514,6 +500,80 @@ func (j *file) field(off uint64) (idx int, val []byte, shared bool, err error) {
 		j.st.FieldsTruncated++
 	}
 	return j.remember(off, nEntries, k, v)
+}
+
+// nameWanted reports whether a decoded prefix names a wanted field.
+func (j *file) nameWanted(p []byte) bool {
+	eq := bytes.IndexByte(p, '=')
+	if eq < 0 || eq > j.maxName {
+		return false
+	}
+	_, ok := j.wanted[string(p[:eq])]
+	return ok
+}
+
+// nameLearn records the verdict on a prefix and always stops the decode: it
+// reads the name of an object too large to decode before it is known to be wanted.
+func (j *file) nameLearn(p []byte) bool {
+	j.probed, j.probedWanted = true, j.nameWanted(p)
+	return false
+}
+
+// zstdPayload returns the decoded "NAME=value" of a compressed data object, or
+// unwanted=true when its name is not a wanted field. The name is decided in the
+// same pass that decodes the value: the decoder asks once, after maxName+1
+// bytes, and runs on to the end only for a wanted field, so a wanted field is
+// decoded once and an unwanted one costs a prefix (journald writes each
+// compressed field as one block, so the literals are the floor). Only the first
+// block is read for an object past firstBlockRead; a larger object that is not
+// wanted is neither read nor counted as dropped.
+func (j *file) zstdPayload(off, fixed, plen uint64, peek []byte) (payload []byte, unwanted bool, err error) {
+	if j.zd == nil {
+		j.zd = zstd.NewDecoder()
+	}
+	lim := zstd.Limits{MaxOutput: maxDecoded}
+	have := peek[min(fixed, uint64(len(peek))):]
+	n := min(plen, firstBlockRead)
+	raw, err := j.payload(off+fixed, n, have)
+	if err != nil {
+		return nil, false, err
+	}
+	if plen > firstBlockRead {
+		j.probed = false
+		out, _, derr := j.zd.DecodeProbe(j.dec[:0], raw, j.maxName+1, j.learn, lim)
+		j.dec = out
+		j.st.DecodedBytes += uint64(len(out))
+		if j.probed && !j.probedWanted {
+			return nil, true, nil
+		}
+		if plen > maxCompressed {
+			j.st.FieldsDropped++
+			return nil, false, fmt.Errorf("%w: compressed field of %d bytes", ErrCorrupt, plen)
+		}
+		if !j.probed && derr != nil {
+			j.st.DecodeErrors++
+			return nil, false, fmt.Errorf("%w: zstd field at %d: %v", ErrCorrupt, off, derr)
+		}
+		// A wanted field larger than the first read: read the rest, decode whole.
+		if raw, err = j.payload(off+fixed, plen, nil); err != nil {
+			return nil, false, err
+		}
+		j.dec, err = j.zd.Decode(j.dec[:0], raw, lim)
+		j.st.DecodedBytes += uint64(len(j.dec))
+		if err != nil {
+			j.st.DecodeErrors++
+			return nil, false, fmt.Errorf("%w: zstd field at %d: %v", ErrCorrupt, off, err)
+		}
+		return j.dec, false, nil
+	}
+	out, trunc, err := j.zd.DecodeProbe(j.dec[:0], raw, j.maxName+1, j.keep, lim)
+	if err != nil {
+		j.st.DecodeErrors++
+		return nil, false, fmt.Errorf("%w: zstd field at %d: %v", ErrCorrupt, off, err)
+	}
+	j.dec = out
+	j.st.DecodedBytes += uint64(len(out))
+	return out, trunc, nil
 }
 
 // payload reads plen bytes at off, reusing bytes already in have.

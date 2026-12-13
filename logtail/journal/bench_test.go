@@ -33,13 +33,20 @@ func BenchmarkJournalRead(b *testing.B) {
 	for _, tc := range []struct {
 		name string
 		zstd bool
-	}{{"plain", false}, {"zstd", true}} {
+		real bool // every MESSAGE is its own object holding a real zstd CLI frame
+	}{{"plain", false, false}, {"zstd", true, false}, {"zstd-real", true, true}} {
 		b.Run(tc.name, func(b *testing.B) {
 			dir := b.TempDir()
 			s := newJ(true, tc.zstd, 5, 1, 1_000_000)
+			if tc.real {
+				s.uniqueMsg = realMessageFrame
+			}
 			var msgBytes int64
 			for i := 0; i < benchEntries; i++ {
 				m := benchMessage(i)
+				if tc.real {
+					m = realBody
+				}
 				msgBytes += int64(len(m))
 				s.add(m)
 			}
@@ -60,6 +67,7 @@ func BenchmarkJournalRead(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			var entries int
+			var decoded uint64
 			for i := 0; i < b.N; i++ {
 				b.StopTimer()
 				state := filepath.Join(stateDir, "state-"+strconv.Itoa(i)+".json")
@@ -86,12 +94,14 @@ func BenchmarkJournalRead(b *testing.B) {
 						b.Fatal(err)
 					}
 				}
+				decoded = j.Stats().DecodedBytes
 				j.Close()
 				if entries != benchEntries {
 					b.Fatalf("drained %d entries, want %d", entries, benchEntries)
 				}
 			}
 			b.ReportMetric(float64(entries), "entries/op")
+			b.ReportMetric(float64(decoded)/float64(entries), "decodedB/entry")
 		})
 	}
 }

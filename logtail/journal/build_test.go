@@ -19,6 +19,8 @@ type jfile struct {
 	seq0, rt0     uint64
 	state         uint8
 	rtBack        func(n int) uint64 // optional backward clock step: subtracted from entry n's realtime
+	seqs          map[int]uint64     // optional explicit seqnum of entry n (journald numbers one counter across files)
+	uniqueMsg     []byte             // optional zstd frame: every MESSAGE gets its OWN data object with this payload
 
 	buf    []byte
 	data   map[string]uint64
@@ -34,6 +36,25 @@ type arrRef struct {
 func newJ(compact, zstd bool, seqID byte, seq0, rt0 uint64) *jfile {
 	return &jfile{compact: compact, zstd: zstd, seqID: seqID, seq0: seq0, rt0: rt0,
 		buf: make([]byte, headerRead), data: map[string]uint64{}}
+}
+
+// seqOf is the seqnum of entry n: explicit when seqs names it, else seq0+n.
+func (b *jfile) seqOf(n int) uint64 {
+	if s, ok := b.seqs[n]; ok {
+		return s
+	}
+	return b.seq0 + uint64(n)
+}
+
+// addSeqs appends one entry per seqnum, "line <seq>", with exactly those seqnums.
+func (b *jfile) addSeqs(seqs ...uint64) {
+	if b.seqs == nil {
+		b.seqs = map[int]uint64{}
+	}
+	for _, s := range seqs {
+		b.seqs[b.n] = s
+		b.add(fmt.Sprintf("line %d", s))
+	}
 }
 
 func (b *jfile) itemSz() int {
@@ -70,6 +91,11 @@ func fieldsOf(msg string) []string {
 
 func (b *jfile) dataObject(f string) uint64 {
 	le := binary.LittleEndian
+	if b.uniqueMsg != nil && strings.HasPrefix(f, "MESSAGE=") {
+		body := make([]byte, dataFixedCmp-objHeaderSize)
+		le.PutUint64(body[40:], 1)
+		return b.put(objData, objFlagZstd, append(body, b.uniqueMsg...))
+	}
 	if off, ok := b.data[f]; ok {
 		le.PutUint64(b.buf[off+56:], le.Uint64(b.buf[off+56:])+1)
 		return off
@@ -98,7 +124,7 @@ func (b *jfile) addCorrupt(msg string) { b.addEntry(msg, true) }
 func (b *jfile) addEntry(msg string, corrupt bool) {
 	le := binary.LittleEndian
 	body := make([]byte, entryFixedSize-objHeaderSize)
-	le.PutUint64(body[0:], b.seq0+uint64(b.n))
+	le.PutUint64(body[0:], b.seqOf(b.n))
 	rt := b.rt0 + uint64(b.n)*1000
 	if b.rtBack != nil {
 		rt -= b.rtBack(b.n)
@@ -173,8 +199,8 @@ func (b *jfile) syncHeader() {
 	le.PutUint64(h[96:], uint64(len(b.buf)-headerRead))
 	le.PutUint64(h[152:], uint64(b.n))
 	last := uint64(max(b.n-1, 0))
-	le.PutUint64(h[160:], b.seq0+last)
-	le.PutUint64(h[168:], b.seq0)
+	le.PutUint64(h[160:], b.seqOf(int(last)))
+	le.PutUint64(h[168:], b.seqOf(0))
 	if len(b.arrays) > 0 {
 		le.PutUint64(h[176:], b.arrays[0].off)
 	}

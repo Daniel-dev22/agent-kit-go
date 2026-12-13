@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -29,7 +30,9 @@ var (
 	// saved sequence id matches no journal file: the entries between the saved
 	// cursor and the oldest entry of the files found cannot be counted, so the
 	// possible loss is reported rather than left to a counter. Stats.CursorInvalid
-	// counts it.
+	// counts it. It is not fatal: the Poll that reports it also delivers the
+	// entries it found (resumed by realtime), it is reported once, and polling
+	// carries on, so a consumer must not stop on it.
 	ErrCursorInvalid = errors.New("journal: saved cursor matches no journal file, resuming by realtime")
 )
 
@@ -145,7 +148,13 @@ type Stats struct {
 	EntriesRead, EntriesEmitted uint64
 	// Gaps counts entries known lost: vacuumed away behind the cursor, skipped by
 	// the replay caps, dropped with a removed file over the MaxGone caps, or whose
-	// data object this reader cannot decode (UnsupportedObjects).
+	// data object this reader cannot decode (UnsupportedObjects). A hole in the
+	// sequence numbers of one sequence id counts as a Gap only where one file ends
+	// and the next begins (a file journald deleted before it was opened) and at a
+	// restart (entries vacuumed while the reader was down), and then only the
+	// numbers no other journal file present holds: a lower bound, exact when every
+	// journal sharing the counter is still on disk. A hole inside one file is
+	// another journal's entry (journald deletes whole files only), never a Gap.
 	// CursorInvalid counts restarts whose saved sequence id matched no file (the
 	// entries lost are unknown, so Poll also returns ErrCursorInvalid once).
 	Gaps, CursorInvalid uint64
@@ -177,11 +186,12 @@ type Stats struct {
 	// GoneDropped counts removed files closed over the MaxGone caps, their
 	// unread entries counted in Gaps.
 	GoneDropped uint64
-	// SeqnumSkips counts sequence numbers missing between consecutively read
-	// entries of one sequence id. journald numbers system and user journals from
-	// one counter, so with the default Include this is an upper bound on loss (the
-	// holes are mostly user-journal entries); it is the only signal for a journal
-	// file removed before it was ever opened.
+	// SeqnumSkips counts every sequence number missing between consecutively read
+	// entries of one sequence id, wherever the hole falls. journald numbers system
+	// and user journals from one counter, so with the default Include this is an
+	// upper bound on loss (the holes are mostly user-journal entries); it is a
+	// diagnostic, not a loss count. Gaps takes from it only the holes at a file
+	// boundary and at a restart, less what other journals on disk account for.
 	SeqnumSkips uint64
 	// DecodedBytes counts bytes produced by zstd decoding (name probes included):
 	// the cost of compressed fields, which a name-first probe keeps near zero for
@@ -208,6 +218,7 @@ type slot struct {
 	lastErr string // last refresh error reported: only a change is reported again
 	objWarn bool   // an unsupported data object was already reported for this file
 	byRT    bool   // positioned by realtime across a sequence id: see read
+	checked bool   // the file's first delivered entry was compared with the one before it
 }
 
 // badFile is a refused file. A refusal for an unsupported layout (perm) holds
@@ -509,14 +520,17 @@ func (j *Journal) scan() []error {
 	// first: entries appended since the last refresh are still in the unlinked file.
 	kept := j.gone[:0]
 	for _, s := range j.gone {
-		if s.unread() == 0 {
+		// Every removed file that journald may still write to is re-read through
+		// its descriptor, drained or not: the unread count that capGone turns into
+		// Gaps must include entries appended since the last look.
+		if s.f.hdr.state != stateArchived {
 			if rerr := j.refreshSlot(s, s.f.path); rerr != nil {
 				errs = append(errs, rerr)
 			}
-			if s.unread() == 0 {
-				s.f.close()
-				continue
-			}
+		}
+		if s.unread() == 0 {
+			s.f.close()
+			continue
 		}
 		kept = append(kept, s)
 	}
@@ -771,7 +785,7 @@ func (j *Journal) position(fresh []*slot) []error {
 			j.stats.CursorInvalid++
 			errs = append(errs, ErrCursorInvalid)
 		} else if oldestHead > j.pos.Seqnum+1 {
-			j.stats.Gaps += oldestHead - j.pos.Seqnum - 1
+			j.stats.Gaps += j.lostSeqnums(j.pos.SeqnumID, j.pos.Seqnum, oldestHead)
 		}
 		j.capBacklog()
 	}
@@ -779,6 +793,64 @@ func (j *Journal) position(fresh []*slot) []error {
 		j.seekTail()
 	}
 	return errs
+}
+
+// lostSeqnums returns how many of the sequence numbers strictly between lo and
+// hi (one sequence id) are known to be lost: the hole, less the entries of that
+// sequence id that other journal files still present in the directories hold in
+// it. journald numbers the system journal and every user journal from one
+// counter, so a hole is not by itself a loss; whatever a present file accounts
+// for is subtracted, and what remains is a lower bound that is exact when every
+// journal that shared the counter is still on disk. It runs when a hole is met
+// (a rotation or a restart), never per entry, and opens the files it has to.
+func (j *Journal) lostSeqnums(id string, lo, hi uint64) uint64 {
+	if hi <= lo+1 {
+		return 0
+	}
+	hole := hi - lo - 1
+	held := uint64(0)
+	count := func(f *file) {
+		if f.seqHex == id {
+			held += f.firstAfter(hi-1, true) - f.firstAfter(lo, true)
+		}
+	}
+	for _, s := range j.files {
+		count(s.f)
+	}
+	for _, s := range j.gone {
+		count(s.f)
+	}
+	var scratch Stats
+	opened := 0
+	for _, dir := range j.cfg.Dirs {
+		ents, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, e := range ents {
+			if name := e.Name(); !strings.HasSuffix(name, ".journal") && !strings.HasSuffix(name, ".journal~") {
+				continue
+			}
+			path := filepath.Join(dir, e.Name())
+			fi, err := os.Stat(path)
+			if err != nil {
+				continue
+			}
+			if key, ok := keyOf(fi); !ok || j.files[key] != nil {
+				continue
+			}
+			if opened++; opened > maxFiles {
+				break
+			}
+			f, err := openFile(path, j.fields, j.cfg.MaxValueBytes, &scratch)
+			if err != nil {
+				continue
+			}
+			count(f)
+			f.close()
+		}
+	}
+	return hole - min(hole, held)
 }
 
 // capBacklog skips the oldest pending entries beyond ReplayMaxEntries.
@@ -895,7 +967,16 @@ func (j *Journal) read(b *Batch, a *arena) []error {
 			}
 			if j.last.ok && j.last.id == e.SeqnumID && e.Seqnum > j.last.seq+1 {
 				j.stats.SeqnumSkips += e.Seqnum - j.last.seq - 1
+				if !s.checked {
+					// A jump where one file ends and the next begins: journald only
+					// ever deletes whole files, so the numbers between are entries
+					// that no longer exist anywhere (less those held by another
+					// journal, see lostSeqnums). A jump inside one file is another
+					// journal's entry and is never a Gap.
+					j.stats.Gaps += j.lostSeqnums(e.SeqnumID, j.last.seq, e.Seqnum)
+				}
 			}
+			s.checked = true
 			j.last = seqPos{id: e.SeqnumID, seq: e.Seqnum, ok: true}
 			j.pos, j.posSet = e.Cursor(), true
 			j.stats.EntriesEmitted++

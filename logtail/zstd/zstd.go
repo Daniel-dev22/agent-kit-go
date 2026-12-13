@@ -103,16 +103,33 @@ func (z *Decoder) Decode(dst, src []byte, lim Limits) ([]byte, error) {
 }
 
 // DecodePrefix decodes the start of src: it stops once at least n bytes have
-// been appended to dst (at the next sequence or block boundary, so the result
-// may run past n) and reports truncated=true if it stopped before the end of
-// the input. A frame whose declared content size exceeds Limits.MaxOutput is
-// not refused up front, since the rest is never produced; MaxOutput still bounds
-// what is. With n <= 0 it is Decode. The result starts with the same bytes
-// Decode returns.
+// been appended to dst, at the next sequence or block boundary that still has
+// input after it (so the result may run past n), and reports truncated=true
+// only when it stopped with input left undecoded. Input decoded to its end is
+// never reported truncated, however small n is: a single-block frame, which is
+// what journald writes for a compressed field, comes back whole with
+// truncated=false whenever n falls in its last sequence. A frame whose declared
+// content size exceeds Limits.MaxOutput is not refused up front, since the rest
+// may never be produced; MaxOutput still bounds what is. With n <= 0 it is
+// Decode. The result starts with the same bytes Decode returns.
 func (z *Decoder) DecodePrefix(dst, src []byte, n int, lim Limits) (out []byte, truncated bool, err error) {
-	out, truncated, err = decodeFrames(&z.d, dst, src, lim.withDefaults(), n)
+	return z.DecodeProbe(dst, src, n, nil, lim)
+}
+
+// DecodeProbe is DecodePrefix with a single-pass continuation. Once n bytes
+// have been produced it calls probe, exactly once, with the output of this call
+// so far (valid only during the call). If probe returns true the same pass
+// carries on to the end of the input (truncated=false, the full result, the
+// bytes already decoded are not decoded again); if it returns false, or probe is
+// nil, the decode stops there with truncated=true. When the input ends before n
+// bytes, or inside the last sequence of the last block, probe is not called and
+// the full result comes back with truncated=false: the caller then decides on
+// the returned bytes.
+func (z *Decoder) DecodeProbe(dst, src []byte, n int, probe func(prefix []byte) bool, lim Limits) (out []byte, truncated bool, err error) {
+	out, truncated, err = decodeFrames(&z.d, dst, src, lim.withDefaults(), n, probe)
 	if z.d != nil {
 		z.d.lit = nil
+		z.d.probe = nil
 	}
 	if err != nil {
 		return dst, false, err
@@ -121,7 +138,7 @@ func (z *Decoder) DecodePrefix(dst, src []byte, n int, lim Limits) (out []byte, 
 }
 
 func decode(dp **decoder, dst, src []byte, lim Limits) ([]byte, error) {
-	out, _, err := decodeFrames(dp, dst, src, lim.withDefaults(), 0)
+	out, _, err := decodeFrames(dp, dst, src, lim.withDefaults(), 0, nil)
 	if err != nil {
 		return dst, err
 	}
@@ -140,7 +157,7 @@ func fill(buf []byte, b byte) {
 	}
 }
 
-func decodeFrames(dp **decoder, dst, src []byte, lim Limits, stop int) ([]byte, bool, error) {
+func decodeFrames(dp **decoder, dst, src []byte, lim Limits, stop int, probe func([]byte) bool) ([]byte, bool, error) {
 	out := dst
 	base := len(dst)
 	frames := 0
@@ -183,7 +200,7 @@ func decodeFrames(dp **decoder, dst, src []byte, lim Limits, stop int) ([]byte, 
 		d := *dp
 		d.maxOut = lim.MaxOutput
 		d.base = base
-		d.stop, d.stopped = stop, false
+		d.stop, d.stopped, d.probe = stop, false, probe
 		out, src, err = d.frame(out, src, &h)
 		if err != nil {
 			return nil, false, err
@@ -192,6 +209,9 @@ func decodeFrames(dp **decoder, dst, src []byte, lim Limits, stop int) ([]byte, 
 		if d.stopped {
 			d.stop = 0
 			return out, true, nil
+		}
+		if d.stop == 0 {
+			stop = 0 // the probe accepted: the rest of the input is decoded whole
 		}
 	}
 	if frames == 0 {
