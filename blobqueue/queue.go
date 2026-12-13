@@ -56,9 +56,23 @@ type Config struct {
 	AllowNonWAL bool // tests and in-memory databases only
 
 	OnDead func(DeadLetter) // every row removed undelivered because the receiver refused it for good
+	// OnAck is called once per ack the queue APPLIED: the ack passed validation and its deletes committed.
+	// It is never called for a discarded ack (invalid counts, a foreign or repeated seq) or when the delete
+	// failed, so a resent batch is not counted twice. Count delivery outcomes here, never in the Sender: the
+	// Sender cannot know whether the queue will accept its ack. It runs on the drain goroutine; keep it quick.
+	OnAck  func(AckOutcome)
 	Now    func() time.Time // default time.Now
 	Rand   func() float64   // [0,1) for backoff jitter; default math/rand/v2
 	Logger *slog.Logger
+}
+
+// AckOutcome is what one applied ack did to the queue. Accepted+Duplicate rows were delivered and deleted,
+// Dead rows were refused for good and deleted, Held rows were refused as retryable and stay queued.
+type AckOutcome struct {
+	Accepted  int
+	Duplicate int
+	Dead      []DeadLetter
+	Held      []Rejection
 }
 
 // DeadLetter describes an item the receiver refused permanently.
