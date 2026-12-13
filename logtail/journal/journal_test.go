@@ -191,7 +191,10 @@ func TestRotationDeliversOldTailThenNewFileWithoutLossOrDuplicates(t *testing.T)
 	}
 }
 
-func TestVanishedFileWithUnreadEntriesIsAGapNotSilent(t *testing.T) {
+// TestVanishedFileIsDrainedThroughItsOpenFd: a file vacuumed or deleted while
+// unread entries remain still holds its data through the open descriptor, so
+// the backlog is delivered (not counted lost) and the file is closed once empty.
+func TestVanishedFileIsDrainedThroughItsOpenFd(t *testing.T) {
 	dir := t.TempDir()
 	active := filepath.Join(dir, "system.journal")
 	s := newJ(true, false, 3, 1, 1_000_000)
@@ -206,8 +209,18 @@ func TestVanishedFileWithUnreadEntriesIsAGapNotSilent(t *testing.T) {
 		t.Fatal(err)
 	}
 	j.scan()
-	if g := j.Stats().Gaps; g != 7 {
-		t.Fatalf("gaps = %d, want 7", g)
+	b := poll(t, j)
+	if got := messages(t, j, b); !equal(got, []string{"line 3", "line 4", "line 5", "line 6", "line 7", "line 8", "line 9"}) {
+		t.Fatalf("delivered %v from the vanished file", got)
+	}
+	if err := j.Ack(b); err != nil {
+		t.Fatal(err)
+	}
+	if b := poll(t, j); b != nil {
+		t.Fatalf("drained file delivered again: %v", messages(t, j, b))
+	}
+	if st := j.Stats(); st.Gaps != 0 || st.Files != 0 {
+		t.Fatalf("gaps = %d files = %d, want 0 and 0 (drained, then closed)", st.Gaps, st.Files)
 	}
 }
 

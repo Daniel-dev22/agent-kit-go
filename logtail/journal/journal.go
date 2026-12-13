@@ -19,6 +19,11 @@ var (
 	ErrStaleBatch = errors.New("journal: batch is not the outstanding batch")
 	// ErrClosed is returned after Close.
 	ErrClosed = errors.New("journal: reader closed")
+	// ErrStateReset is returned once, by the first Poll, when the durable cursor
+	// was unreadable and the reader restarted at the tail: the entries written
+	// since the last acknowledged batch are not delivered. Stats.StateResets
+	// counts it.
+	ErrStateReset = errors.New("journal: cursor state unreadable, restarting at the tail")
 )
 
 // DefaultFields are the journal fields decoded when Config.Fields is empty.
@@ -33,6 +38,9 @@ const (
 	maxFiles      = 256 // a journal directory holds tens of files; more is not a journal dir
 	unixMicro     = uint64(time.Microsecond)
 	defaultBatch  = 2000
+	// defaultBatchBytes caps the value bytes of one batch: at the default entry
+	// cap, 10 fields of 64 KiB could otherwise reach ~1.2 GiB.
+	defaultBatchBytes = 8 << 20
 	defaultValue  = 64 << 10
 	defaultReplay = 100_000
 	defaultAge    = time.Hour
@@ -53,6 +61,14 @@ type Config struct {
 	Fields []string
 	// MaxEntries bounds the entries per Poll (default 2000).
 	MaxEntries int
+	// MaxBatchBytes bounds the field-value bytes of one batch (default 8 MiB).
+	// The entry that crosses it is kept, so a batch always holds at least one.
+	MaxBatchBytes int
+	// MaxAttempts bounds the entries examined per Poll, including corrupt and
+	// duplicate ones that are not returned (default 4 x MaxEntries): a damaged
+	// file cannot hold the reader's lock for more than this much work. The rest
+	// is examined by the next Poll.
+	MaxAttempts int
 	// MaxValueBytes bounds one field value (default 64 KiB); longer values are
 	// truncated and counted.
 	MaxValueBytes int
@@ -100,10 +116,16 @@ type Batch struct {
 // Stats are cumulative counters plus two gauges (Files, UnsupportedFiles).
 type Stats struct {
 	EntriesRead, EntriesEmitted uint64
-	// Gaps counts entries known lost: vacuumed away behind the cursor, or in a
-	// file removed before it was read. CursorInvalid counts restarts whose
-	// saved sequence id matched no file.
+	// Gaps counts entries known lost: vacuumed away behind the cursor, or whose
+	// data object this reader cannot decode (UnsupportedObjects).
+	// CursorInvalid counts restarts whose saved sequence id matched no file.
 	Gaps, CursorInvalid uint64
+	// UnsupportedObjects counts entries dropped because a data object carried an
+	// XZ/LZ4 flag the file header does not declare (each is also a Gap).
+	UnsupportedObjects uint64
+	// ResumeProbeErrors counts unreadable entries met while locating the resume
+	// position; the search then resumes earlier, never later.
+	ResumeProbeErrors uint64
 	// SkippedReplay counts entries skipped by the replay caps.
 	SkippedReplay uint64
 	// Duplicates counts entries skipped because their sequence number was
@@ -118,8 +140,10 @@ type Stats struct {
 	StateWrites               uint64
 	StateWriteErrors          uint64
 	StateResets, Redeliveries uint64
-	// Gauges.
-	Files, UnsupportedFiles int
+	// Gauges. Files counts open files (including removed ones still being
+	// drained); UnsupportedFiles the files refused at open (unsupported or
+	// corrupt); FilesIgnored the matching files beyond the 256-file limit.
+	Files, UnsupportedFiles, FilesIgnored int
 }
 
 type stateFile struct {
@@ -131,9 +155,21 @@ type stateFile struct {
 type fileKey struct{ dev, ino uint64 }
 
 type slot struct {
-	f      *file
-	next   uint64
-	sorted bool
+	f       *file
+	next    uint64
+	sorted  bool
+	lastErr string // last refresh error reported: only a change is reported again
+	objWarn bool   // an unsupported data object was already reported for this file
+}
+
+// badFile is a refused file. A refusal for an unsupported layout (perm) holds
+// for as long as the header's file_id is unchanged, however much the file
+// grows; any other refusal is retried when the file grows or is replaced.
+type badFile struct {
+	size int64
+	id   [16]byte
+	perm bool
+	msg  string
 }
 
 // Journal reads the system journal across rotation with a durable cursor.
@@ -144,7 +180,8 @@ type Journal struct {
 	fields  map[string]int
 	files   map[fileKey]*slot
 	order   []*slot
-	bad     map[fileKey]int64 // refused files: key -> size when refused
+	gone    []*slot // removed files with unread entries, drained through the open fd
+	bad     map[fileKey]badFile
 	state   stateFile
 	pos     Cursor // last delivered or skipped position
 	posSet  bool
@@ -154,6 +191,8 @@ type Journal struct {
 	stats   Stats
 	closed  bool
 	dirty   bool // pos moved with no batch to carry it
+
+	resetErr error // reported once by the first Poll
 }
 
 // New validates cfg and loads the durable cursor. No file is opened until Poll.
@@ -173,6 +212,12 @@ func New(cfg Config) (*Journal, error) {
 	if cfg.MaxValueBytes <= 0 {
 		cfg.MaxValueBytes = defaultValue
 	}
+	if cfg.MaxBatchBytes <= 0 {
+		cfg.MaxBatchBytes = defaultBatchBytes
+	}
+	if cfg.MaxAttempts <= 0 {
+		cfg.MaxAttempts = 4 * cfg.MaxEntries
+	}
 	if cfg.ReplayMaxEntries <= 0 {
 		cfg.ReplayMaxEntries = defaultReplay
 	}
@@ -183,7 +228,7 @@ func New(cfg Config) (*Journal, error) {
 		cfg.Now = time.Now
 	}
 	j := &Journal{cfg: cfg, fields: make(map[string]int, len(cfg.Fields)),
-		files: map[fileKey]*slot{}, bad: map[fileKey]int64{}}
+		files: map[fileKey]*slot{}, bad: map[fileKey]badFile{}}
 	for i, f := range cfg.Fields {
 		if _, dup := j.fields[f]; dup {
 			return nil, fmt.Errorf("journal: duplicate field %q", f)
@@ -197,6 +242,7 @@ func New(cfg Config) (*Journal, error) {
 	j.state = st
 	if reset {
 		j.stats.StateResets++
+		j.resetErr = ErrStateReset
 	}
 	j.pos, j.posSet = st.Cursor, st.Set
 	return j, nil
@@ -222,8 +268,10 @@ func loadState(path string) (st stateFile, reset bool, err error) {
 
 // Poll returns the next batch, or nil when there is nothing to deliver. A
 // batch not yet acknowledged is returned again without reading. A non-nil
-// batch may accompany an error (an unsupported or corrupt file): the error is
-// returned once when the file is first seen, and Stats gauges keep reporting it.
+// batch may accompany an error (an unsupported or corrupt file or object, or
+// ErrStateReset): each error is edge-triggered, returned when the condition
+// first appears or its text changes and not again while it persists, and the
+// Stats counters and gauges keep reporting it.
 func (j *Journal) Poll() (*Batch, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -234,11 +282,16 @@ func (j *Journal) Poll() (*Batch, error) {
 		j.stats.Redeliveries++
 		return j.out, nil
 	}
-	errs := j.scan()
+	var errs []error
+	if j.resetErr != nil {
+		errs = append(errs, j.resetErr)
+		j.resetErr = nil
+	}
+	errs = append(errs, j.scan()...)
 	b := &Batch{}
 	var a arena
 	errs = append(errs, j.read(b, &a)...)
-	j.stats.Files = len(j.files)
+	j.stats.Files = len(j.files) + len(j.gone)
 	j.stats.UnsupportedFiles = len(j.bad)
 	err := errors.Join(errs...)
 	if len(b.Entries) == 0 {
@@ -289,7 +342,10 @@ func (j *Journal) Close() error {
 	for _, s := range j.files {
 		errs = append(errs, s.f.close())
 	}
-	j.files, j.order = map[fileKey]*slot{}, nil
+	for _, s := range j.gone {
+		errs = append(errs, s.f.close())
+	}
+	j.files, j.order, j.gone = map[fileKey]*slot{}, nil, nil
 	return errors.Join(errs...)
 }
 
@@ -309,18 +365,23 @@ func (j *Journal) commit(c Cursor) error {
 	return nil
 }
 
-// scan opens new files, closes vanished ones and orders the set.
+// scan opens new files, retires vanished ones and orders the set.
 func (j *Journal) scan() []error {
 	var errs []error
 	seen := make(map[fileKey]bool, len(j.files))
 	var fresh []*slot
+	ignored := 0
 	for _, dir := range j.cfg.Dirs {
 		ents, err := os.ReadDir(dir)
 		if err != nil {
 			continue
 		}
 		for _, e := range ents {
-			if !j.included(e.Name()) || len(seen) >= maxFiles {
+			if !j.included(e.Name()) {
+				continue
+			}
+			if len(seen) >= maxFiles {
+				ignored++
 				continue
 			}
 			path := filepath.Join(dir, e.Name())
@@ -335,23 +396,18 @@ func (j *Journal) scan() []error {
 			seen[key] = true
 			if s := j.files[key]; s != nil {
 				if s.f.hdr.state == stateOnline || fi.Size() != s.f.size {
-					if rerr := s.f.refresh(); rerr != nil {
-						j.stats.CorruptFiles++
-						errs = append(errs, fmt.Errorf("%s: %w", path, rerr))
+					if rerr := j.refreshSlot(s, path); rerr != nil {
+						errs = append(errs, rerr)
 					}
 				}
 				continue
 			}
-			if size, refused := j.bad[key]; refused && size == fi.Size() {
+			if b, refused := j.bad[key]; refused && b.stillRefused(path, fi.Size()) {
 				continue
 			}
 			f, err := openFile(path, j.fields, j.cfg.MaxValueBytes, &j.stats)
 			if err != nil {
-				j.bad[key] = fi.Size()
-				if !errors.Is(err, ErrUnsupported) {
-					j.stats.CorruptFiles++
-				}
-				errs = append(errs, err)
+				errs = j.refuse(errs, key, path, fi.Size(), err)
 				continue
 			}
 			delete(j.bad, key)
@@ -360,15 +416,29 @@ func (j *Journal) scan() []error {
 			fresh = append(fresh, s)
 		}
 	}
+	j.stats.FilesIgnored = ignored
+	// A drained removed file is closed; a newly removed one with unread entries
+	// is kept open (its data is still reachable through the descriptor) and
+	// moved out of the key map, so a new file reusing its inode is a new file.
+	kept := j.gone[:0]
+	for _, s := range j.gone {
+		if s.unread() == 0 {
+			s.f.close()
+			continue
+		}
+		kept = append(kept, s)
+	}
+	j.gone = kept
 	for key, s := range j.files {
 		if seen[key] {
 			continue
 		}
-		if unread := s.f.visible() - min(s.next, s.f.visible()); s.sorted && unread > 0 {
-			j.stats.Gaps += unread
+		delete(j.files, key)
+		if s.sorted && s.unread() > 0 {
+			j.gone = append(j.gone, s)
+			continue
 		}
 		s.f.close()
-		delete(j.files, key)
 	}
 	for key := range j.bad {
 		if !seen[key] {
@@ -379,6 +449,7 @@ func (j *Journal) scan() []error {
 	for _, s := range j.files {
 		j.order = append(j.order, s)
 	}
+	j.order = append(j.order, j.gone...)
 	sort.Slice(j.order, func(a, b int) bool {
 		ha, hb := j.order[a].f.hdr, j.order[b].f.hdr
 		if ha.headRealtime != hb.headRealtime {
@@ -390,6 +461,64 @@ func (j *Journal) scan() []error {
 		errs = append(errs, j.position(fresh)...)
 	}
 	return errs
+}
+
+func (s *slot) unread() uint64 { v := s.f.visible(); return v - min(s.next, v) }
+
+// refreshSlot refreshes an open file. A failure is reported (and counted) when
+// it first appears or its text changes, not on every Poll while it persists.
+func (j *Journal) refreshSlot(s *slot, path string) error {
+	err := s.f.refresh()
+	if err == nil {
+		s.lastErr = ""
+		return nil
+	}
+	if msg := err.Error(); msg != s.lastErr {
+		s.lastErr = msg
+		j.stats.CorruptFiles++
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	return nil
+}
+
+// refuse records a file that failed to open and reports the failure once per
+// distinct message (a growing file or an unchanged refusal is not re-reported).
+func (j *Journal) refuse(errs []error, key fileKey, path string, size int64, err error) []error {
+	perm := errors.Is(err, ErrUnsupported)
+	prev, had := j.bad[key]
+	j.bad[key] = badFile{size: size, id: peekFileID(path), perm: perm, msg: err.Error()}
+	if had && prev.msg == err.Error() {
+		return errs
+	}
+	if !perm {
+		j.stats.CorruptFiles++
+	}
+	return append(errs, err)
+}
+
+// stillRefused reports whether the refusal still applies: the file is the same
+// file (header file_id) and, unless the refusal is for an unsupported layout,
+// it has not grown.
+func (b badFile) stillRefused(path string, size int64) bool {
+	if peekFileID(path) != b.id {
+		return false
+	}
+	return b.perm || b.size == size
+}
+
+// peekFileID reads the header's file_id (offset 24): one pread, the cheap check
+// that a refused file was replaced by a different one under the same inode.
+func peekFileID(path string) (id [16]byte) {
+	f, err := os.Open(path)
+	if err != nil {
+		return id
+	}
+	defer f.Close()
+	var b [40]byte
+	if n, _ := f.ReadAt(b[:], 0); n == len(b) {
+		copy(id[:], b[24:40])
+	}
+	return id
 }
 
 func (j *Journal) included(name string) bool {
@@ -431,7 +560,6 @@ func (j *Journal) position(fresh []*slot) []error {
 		}
 		f := s.f
 		var next uint64
-		var err error
 		switch {
 		case !j.posSet && startup:
 			next = f.visible()
@@ -442,17 +570,12 @@ func (j *Journal) position(fresh []*slot) []error {
 			if oldestHead == 0 || f.hdr.headSeqnum < oldestHead {
 				oldestHead = f.hdr.headSeqnum
 			}
-			next, err = f.firstAfter(j.pos.Seqnum, true)
+			next = f.firstAfter(j.pos.Seqnum, true)
 		default:
-			next, err = f.firstAfter(j.pos.Realtime, false)
-		}
-		if err != nil {
-			errs = append(errs, fmt.Errorf("%s: %w", f.path, err))
-			j.stats.CorruptFiles++
-			next = f.visible()
+			next = f.firstAfter(j.pos.Realtime, false)
 		}
 		if j.posSet && startup && cutoff > 0 {
-			if aged, aerr := f.firstAfter(cutoff, false); aerr == nil && aged > next {
+			if aged := f.firstAfter(cutoff, false); aged > next {
 				j.stats.SkippedReplay += aged - next
 				next = aged
 			}
@@ -518,26 +641,56 @@ func contains(s []*slot, x *slot) bool {
 	return false
 }
 
-// read decodes entries, in file order, into b.
+// valSlab hands out the Values slices of one batch from a few backing arrays
+// instead of one allocation per entry.
+type valSlab struct {
+	vals [][]byte
+	n    int
+	grow int
+}
+
+func (v *valSlab) take() [][]byte {
+	if len(v.vals) < v.n {
+		v.grow = min(max(v.grow*2, 8), 256)
+		v.vals = make([][]byte, v.n*v.grow)
+	}
+	s := v.vals[:v.n:v.n]
+	v.vals = v.vals[v.n:]
+	return s
+}
+
+// read decodes entries, in file order, into b. One Poll examines at most
+// MaxAttempts entries (returned or not), returns at most MaxEntries and stops
+// once MaxBatchBytes of values are held; the rest waits for the next Poll.
 func (j *Journal) read(b *Batch, a *arena) []error {
 	var errs []error
+	slab := valSlab{n: len(j.fields)}
+	attempts, held := 0, 0
+	full := func() bool {
+		return len(b.Entries) >= j.cfg.MaxEntries || held >= j.cfg.MaxBatchBytes || attempts >= j.cfg.MaxAttempts
+	}
 	for _, s := range j.order {
 		if !s.sorted {
 			continue
 		}
 		f := s.f
-		for s.next < f.visible() && len(b.Entries) < j.cfg.MaxEntries {
+		for s.next < f.visible() && !full() {
 			i := s.next
 			s.next++
+			attempts++
 			j.stats.EntriesRead++
-			e := Entry{Values: make([][]byte, len(j.fields))}
+			e := Entry{Values: slab.take()}
 			if err := f.readEntry(i, a, &e); err != nil {
 				if errors.Is(err, ErrUnsupported) {
-					j.stats.CorruptFiles++
-					j.bad[fileKey{f.dev, f.ino}] = f.size
-					errs = append(errs, fmt.Errorf("%s: %w", f.path, err))
-					s.next = f.visible()
-					break
+					// One undecodable object loses this entry (a counted Gap), not
+					// the rest of the file; the report is once per file.
+					j.stats.UnsupportedObjects++
+					j.stats.Gaps++
+					if !s.objWarn {
+						s.objWarn = true
+						errs = append(errs, fmt.Errorf("%s: %w", f.path, err))
+					}
+					continue
 				}
 				j.stats.CorruptEntries++
 				continue
@@ -548,9 +701,12 @@ func (j *Journal) read(b *Batch, a *arena) []error {
 			}
 			j.pos, j.posSet = e.Cursor(), true
 			j.stats.EntriesEmitted++
+			for _, v := range e.Values {
+				held += len(v)
+			}
 			b.Entries = append(b.Entries, e)
 		}
-		if len(b.Entries) >= j.cfg.MaxEntries {
+		if full() {
 			break
 		}
 	}

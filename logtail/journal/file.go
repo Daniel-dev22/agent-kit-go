@@ -37,6 +37,7 @@ type cached struct {
 
 type arrayRef struct {
 	off   uint64
+	end   uint64 // off + the object size rounded up to 8: the next array starts at or after it
 	cap   uint64
 	start uint64
 }
@@ -56,7 +57,10 @@ type file struct {
 	cache   map[uint64]cached
 	scratch []byte
 	dec     []byte
-	big     []byte // payloads longer than the peek
+	big     []byte // payloads longer than the peek, and compressed payloads
+	seqHex  string // hex of hdr.seqnumID, fixed for the life of the file
+	bootRaw [16]byte
+	bootHex string
 	zd      *zstd.Decoder // allocated on the first compressed object
 	ebuf    []byte
 	st      *Stats
@@ -79,13 +83,8 @@ func openFile(path string, wanted map[string]int, maxVal int, st *Stats) (*file,
 	jf.dev, jf.ino, _ = devIno(fi)
 	if err := jf.refresh(); err != nil {
 		f.Close()
-		return nil, err
-	}
-	if err := checkIncompat(jf.hdr.incompat); err != nil {
-		f.Close()
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	jf.initLayout()
 	return jf, nil
 }
 
@@ -101,11 +100,11 @@ func (j *file) readAt(p []byte, off uint64) (int, error) {
 }
 
 // refresh re-reads the header and the file size and extends the entry-array
-// chain to cover every entry the header now publishes.
+// chain to cover every entry the header now publishes. The incompatible flags
+// are checked straight after the header parses, before any offset is followed:
+// a layout this reader does not know must be refused as ErrUnsupported (naming
+// the flag), never reported as a corrupt chain.
 func (j *file) refresh() error {
-	if fi, err := j.f.Stat(); err == nil {
-		j.size = fi.Size()
-	}
 	var raw [headerRead]byte
 	n, err := j.readAt(raw[:], 0)
 	if err != nil {
@@ -115,7 +114,21 @@ func (j *file) refresh() error {
 	if err != nil {
 		return err
 	}
+	if err := checkIncompat(h.incompat); err != nil {
+		return err
+	}
+	// The size is read after the header: the file only grows, so every object
+	// the header publishes lies inside it.
+	fi, err := j.f.Stat()
+	if err != nil {
+		return err
+	}
+	j.size = fi.Size()
+	if j.seqHex == "" || h.seqnumID != j.hdr.seqnumID {
+		j.seqHex = hex(h.seqnumID) // once per file: every entry carries it
+	}
 	j.hdr = h
+	j.initLayout()
 	return j.extend()
 }
 
@@ -123,11 +136,17 @@ func (j *file) refresh() error {
 // reachable through the array chain.
 func (j *file) visible() uint64 { return min(j.hdr.nEntries, j.covered) }
 
+// extend follows the entry-array chain until it covers the published entries.
+// journald only ever appends arrays, so each one must start at or after the end
+// of the previous one and lie wholly inside the file; a chain that loops back,
+// overlaps or runs past the end is ErrCorrupt. That bounds the chain, and so
+// visible(), by the file size: a crafted or bit-flipped n_entries cannot make
+// the reader walk more than size/itemSz entries.
 func (j *file) extend() error {
 	for j.covered < j.hdr.nEntries {
-		var off uint64
+		var off, minOff uint64
 		if len(j.arrays) == 0 {
-			off = j.hdr.entryArrayOff
+			off, minOff = j.hdr.entryArrayOff, j.hdr.headerSize
 		} else {
 			last := j.arrays[len(j.arrays)-1]
 			var nx [8]byte
@@ -135,10 +154,13 @@ func (j *file) extend() error {
 			if err != nil || n < 8 {
 				return nil
 			}
-			off = binary.LittleEndian.Uint64(nx[:])
+			off, minOff = binary.LittleEndian.Uint64(nx[:]), last.end
 		}
 		if off == 0 {
 			return nil // published count is ahead of the chain: not visible yet
+		}
+		if off < minOff {
+			return fmt.Errorf("%w: entry array chain goes back to %d (must start at or after %d)", ErrCorrupt, off, minOff)
 		}
 		if err := j.checkOff(off, arrayFixedSize); err != nil {
 			return err
@@ -149,25 +171,24 @@ func (j *file) extend() error {
 			return fmt.Errorf("%w: entry array at %d unreadable", ErrCorrupt, off)
 		}
 		size := binary.LittleEndian.Uint64(oh[8:])
-		itemSz := uint64(8)
-		if j.hdr.compact() {
-			itemSz = 4
-		}
-		if oh[0] != objEntryArray || size < arrayFixedSize || (size-arrayFixedSize)%itemSz != 0 {
+		if oh[0] != objEntryArray || size < arrayFixedSize || (size-arrayFixedSize)%j.itemSz != 0 {
 			return fmt.Errorf("%w: bad entry array at %d", ErrCorrupt, off)
 		}
-		c := (size - arrayFixedSize) / itemSz
+		if size > uint64(j.size)-off { // off <= size(file) by checkOff; no wrap
+			return fmt.Errorf("%w: entry array at %d of %d bytes runs past the end of the file", ErrCorrupt, off, size)
+		}
+		c := (size - arrayFixedSize) / j.itemSz
 		if c == 0 {
 			return fmt.Errorf("%w: empty entry array at %d", ErrCorrupt, off)
 		}
-		j.arrays = append(j.arrays, arrayRef{off: off, cap: c, start: j.covered})
+		j.arrays = append(j.arrays, arrayRef{off: off, end: off + (size+7)&^7, cap: c, start: j.covered})
 		j.covered += c
 	}
 	return nil
 }
 
 func (j *file) checkOff(off, need uint64) error {
-	if off%8 != 0 || off < j.hdr.headerSize || off+need > uint64(j.size) {
+	if off%8 != 0 || off < j.hdr.headerSize || off > uint64(j.size) || need > uint64(j.size)-off {
 		return fmt.Errorf("%w: offset %d out of range", ErrCorrupt, off)
 	}
 	return nil
@@ -216,13 +237,26 @@ func (j *file) key(i uint64) (seqnum, realtime uint64, err error) {
 
 // firstAfter returns the index of the first entry whose seqnum (bySeq) or
 // realtime (!bySeq) is greater than v; visible() when there is none.
-func (j *file) firstAfter(v uint64, bySeq bool) (uint64, error) {
+//
+// Seqnum is monotonic within one sequence id, so that search is exact. Realtime
+// is not (the wall clock can step backwards), so a realtime search is a
+// heuristic that may land away from the true index; the callers only use it
+// across sequence ids and for the replay-age cutoff, where the skipped entries
+// are counted (Stats.SkippedReplay), never lost silently.
+//
+// An unreadable probe entry is treated as "greater than v": the search then
+// resolves to an index at or before the true one, so the entries are read again
+// (a seqnum duplicate is dropped and counted) rather than dropped. Each such
+// probe is counted in Stats.ResumeProbeErrors.
+func (j *file) firstAfter(v uint64, bySeq bool) uint64 {
 	lo, hi := uint64(0), j.visible()
 	for lo < hi {
 		mid := lo + (hi-lo)/2
 		s, r, err := j.key(mid)
 		if err != nil {
-			return 0, err
+			j.st.ResumeProbeErrors++
+			hi = mid
+			continue
 		}
 		k := r
 		if bySeq {
@@ -234,7 +268,7 @@ func (j *file) firstAfter(v uint64, bySeq bool) (uint64, error) {
 			lo = mid + 1
 		}
 	}
-	return lo, nil
+	return lo
 }
 
 // arena hands out value slices from chunks owned by one batch.
@@ -279,10 +313,12 @@ func (j *file) readEntry(i uint64, a *arena, out *Entry) error {
 	out.Seqnum = le.Uint64(buf[16:])
 	out.Realtime = le.Uint64(buf[24:])
 	out.Monotonic = le.Uint64(buf[32:])
-	var boot [16]byte
-	copy(boot[:], buf[40:56])
-	out.BootID = hex(boot)
-	out.SeqnumID = hex(j.hdr.seqnumID)
+	if [16]byte(buf[40:56]) != j.bootRaw || j.bootHex == "" {
+		j.bootRaw = [16]byte(buf[40:56])
+		j.bootHex = hex(j.bootRaw)
+	}
+	out.BootID = j.bootHex
+	out.SeqnumID = j.seqHex
 	for k := range out.Values {
 		out.Values[k] = nil
 	}
@@ -349,7 +385,7 @@ func (j *file) field(off uint64) (idx int, val []byte, shared bool, err error) {
 	if j.hdr.compact() {
 		fixed = dataFixedCmp
 	}
-	if size < fixed || off+size > uint64(j.size) {
+	if size < fixed || off > uint64(j.size) || size > uint64(j.size)-off {
 		return -1, nil, false, fmt.Errorf("%w: data object at %d has size %d", ErrCorrupt, off, size)
 	}
 	nEntries := le.Uint64(buf[56:])
@@ -434,7 +470,12 @@ func (j *file) payload(off, plen uint64, have []byte) ([]byte, error) {
 	if uint64(len(have)) >= plen {
 		return have[:plen], nil
 	}
-	p := make([]byte, plen)
+	// The raw payload is decoded and dropped before the next field, so one
+	// reusable buffer serves every compressed object.
+	if uint64(cap(j.big)) < plen {
+		j.big = make([]byte, plen)
+	}
+	p := j.big[:plen]
 	n, err := j.readAt(p, off)
 	if err != nil || uint64(n) < plen {
 		return nil, fmt.Errorf("%w: object payload at %d truncated", ErrCorrupt, off)

@@ -18,8 +18,9 @@ type jfile struct {
 	seqID         byte
 	seq0, rt0     uint64
 	state         uint8
+	rtBack        func(n int) uint64 // optional backward clock step: subtracted from entry n's realtime
 
-	buf    []byte
+	buf   []byte
 	data   map[string]uint64
 	arrays []arrRef
 	n      int
@@ -98,7 +99,11 @@ func (b *jfile) addEntry(msg string, corrupt bool) {
 	le := binary.LittleEndian
 	body := make([]byte, entryFixedSize-objHeaderSize)
 	le.PutUint64(body[0:], b.seq0+uint64(b.n))
-	le.PutUint64(body[8:], b.rt0+uint64(b.n)*1000)
+	rt := b.rt0 + uint64(b.n)*1000
+	if b.rtBack != nil {
+		rt -= b.rtBack(b.n)
+	}
+	le.PutUint64(body[8:], rt)
 	le.PutUint64(body[16:], uint64(b.n)*10)
 	body[24] = 0xAB // boot id
 	for _, f := range fieldsOf(msg) {
