@@ -20,7 +20,7 @@ func appendTo(t *testing.T, path, s string) {
 	}
 }
 
-func newTailer(t *testing.T, state, path string, mut func(*Config)) *Tailer {
+func newTailer(t testing.TB, state, path string, mut func(*Config)) *Tailer {
 	t.Helper()
 	cfg := Config{StatePath: state, Sources: []SourceConfig{{Name: "syslog", Path: path}}}
 	if mut != nil {
