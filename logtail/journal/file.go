@@ -56,6 +56,7 @@ type file struct {
 	cache   map[uint64]cached
 	scratch []byte
 	dec     []byte
+	big     []byte // payloads longer than the peek
 	zd      *zstd.Decoder // allocated on the first compressed object
 	ebuf    []byte
 	st      *Stats
@@ -394,10 +395,14 @@ func (j *file) field(off uint64) (idx int, val []byte, shared bool, err error) {
 		if uint64(len(have)) >= want {
 			payload = have[:want]
 		} else {
-			if want > uint64(cap(j.scratch)) {
-				j.scratch = make([]byte, fixed+want)
+			// A payload longer than the peek: read it into its own buffer so the
+			// fixed-size peek buffer (and the one-pread cost of every small
+			// field) is never resized.
+			need := fixed + want
+			if uint64(cap(j.big)) < need {
+				j.big = make([]byte, need)
 			}
-			p := j.scratch[:fixed+want]
+			p := j.big[:need]
 			m, err := j.readAt(p, off)
 			if err != nil || uint64(m) < fixed+want {
 				return -1, nil, false, fmt.Errorf("%w: data object at %d truncated", ErrCorrupt, off)

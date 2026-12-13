@@ -320,6 +320,33 @@ func TestLongValueIsTruncatedAndCounted(t *testing.T) {
 	}
 }
 
+// TestValueJustOverThePeekIsRead is the regression for the panic a real
+// journal exposed: a payload longer than the peek buffer but shorter than its
+// capacity once sliced past it (fixed header + payload > cap).
+func TestValueJustOverThePeekIsRead(t *testing.T) {
+	for _, compact := range []bool{false, true} {
+		for _, n := range []int{200, 256, 257, 280, 300, 330, 400, 2000} {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "system.journal")
+			b := make([]byte, n)
+			for i := range b {
+				b[i] = 'a' + byte(i%26)
+			}
+			s := newJ(compact, false, 1, 1, 1_000_000)
+			s.add("first")
+			s.write(t, path)
+			j := newJournal(t, dir, nil)
+			poll(t, j)
+			s.add(string(b))
+			s.write(t, path)
+			got := messages(t, j, poll(t, j))
+			if len(got) != 1 || got[0] != string(b) {
+				t.Fatalf("compact=%v len=%d: delivered %q", compact, n, got)
+			}
+		}
+	}
+}
+
 // TestPreadsPerEntryAreBounded is the op-count assertion: repeated fields
 // (_HOSTNAME, _COMM, ...) are cached by data-object offset, so a steady-state
 // entry costs the array item, the entry object and its unique MESSAGE only.
