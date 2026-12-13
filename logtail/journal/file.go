@@ -1,0 +1,456 @@
+package journal
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"sort"
+
+	"github.com/Daniel-dev22/agent-kit-go/logtail/zstd"
+)
+
+const (
+	// peekBytes is the first read of a data object: it holds the object header
+	// and, for nearly every field, the whole "NAME=value" payload, so a field
+	// costs one pread (or none, when its object is cached).
+	peekBytes = dataFixedCmp + 256
+	// entryReadBytes is the first read of an entry object; a typical entry
+	// (compact 25 fields = 164 B, regular = 464 B) fits in it.
+	entryReadBytes = 1024
+
+	maxCompressed = 1 << 20 // a compressed data object larger than this is dropped (counted)
+	maxDecoded    = 1 << 20
+
+	cacheMaxEntries = 8192
+	cacheMaxValue   = 1024
+)
+
+// cached is the decision for one data object: the wanted-field index (-1 for an
+// unwanted field, so it is not re-read) and the immutable value.
+type cached struct {
+	idx int
+	val []byte
+}
+
+type arrayRef struct {
+	off   uint64
+	cap   uint64
+	start uint64
+}
+
+// file is one open journal file.
+type file struct {
+	f       *os.File
+	path    string
+	dev     uint64
+	ino     uint64
+	size    int64
+	hdr     header
+	arrays  []arrayRef
+	covered uint64 // entries covered by the array chain so far
+	wanted  map[string]int
+	maxVal  int
+	cache   map[uint64]cached
+	scratch []byte
+	dec     []byte
+	zd      *zstd.Decoder // allocated on the first compressed object
+	ebuf    []byte
+	st      *Stats
+	itemSz  uint64 // entry-array item size
+	entrySz uint64 // entry-object item size
+}
+
+func openFile(path string, wanted map[string]int, maxVal int, st *Stats) (*file, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	jf := &file{f: f, path: path, wanted: wanted, maxVal: maxVal, st: st,
+		cache: make(map[uint64]cached, 256), scratch: make([]byte, peekBytes), ebuf: make([]byte, entryReadBytes)}
+	jf.dev, jf.ino, _ = devIno(fi)
+	if err := jf.refresh(); err != nil {
+		f.Close()
+		return nil, err
+	}
+	if err := checkIncompat(jf.hdr.incompat); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	jf.initLayout()
+	return jf, nil
+}
+
+func (j *file) close() error { return j.f.Close() }
+
+func (j *file) readAt(p []byte, off uint64) (int, error) {
+	j.st.Preads++
+	n, err := j.f.ReadAt(p, int64(off))
+	if err == io.EOF {
+		err = nil
+	}
+	return n, err
+}
+
+// refresh re-reads the header and the file size and extends the entry-array
+// chain to cover every entry the header now publishes.
+func (j *file) refresh() error {
+	if fi, err := j.f.Stat(); err == nil {
+		j.size = fi.Size()
+	}
+	var raw [headerRead]byte
+	n, err := j.readAt(raw[:], 0)
+	if err != nil {
+		return err
+	}
+	h, err := parseHeader(raw[:n])
+	if err != nil {
+		return err
+	}
+	j.hdr = h
+	return j.extend()
+}
+
+// visible is the number of entries that are both published (n_entries) and
+// reachable through the array chain.
+func (j *file) visible() uint64 { return min(j.hdr.nEntries, j.covered) }
+
+func (j *file) extend() error {
+	for j.covered < j.hdr.nEntries {
+		var off uint64
+		if len(j.arrays) == 0 {
+			off = j.hdr.entryArrayOff
+		} else {
+			last := j.arrays[len(j.arrays)-1]
+			var nx [8]byte
+			n, err := j.readAt(nx[:], last.off+objHeaderSize)
+			if err != nil || n < 8 {
+				return nil
+			}
+			off = binary.LittleEndian.Uint64(nx[:])
+		}
+		if off == 0 {
+			return nil // published count is ahead of the chain: not visible yet
+		}
+		if err := j.checkOff(off, arrayFixedSize); err != nil {
+			return err
+		}
+		var oh [arrayFixedSize]byte
+		n, err := j.readAt(oh[:], off)
+		if err != nil || n < arrayFixedSize {
+			return fmt.Errorf("%w: entry array at %d unreadable", ErrCorrupt, off)
+		}
+		size := binary.LittleEndian.Uint64(oh[8:])
+		itemSz := uint64(8)
+		if j.hdr.compact() {
+			itemSz = 4
+		}
+		if oh[0] != objEntryArray || size < arrayFixedSize || (size-arrayFixedSize)%itemSz != 0 {
+			return fmt.Errorf("%w: bad entry array at %d", ErrCorrupt, off)
+		}
+		c := (size - arrayFixedSize) / itemSz
+		if c == 0 {
+			return fmt.Errorf("%w: empty entry array at %d", ErrCorrupt, off)
+		}
+		j.arrays = append(j.arrays, arrayRef{off: off, cap: c, start: j.covered})
+		j.covered += c
+	}
+	return nil
+}
+
+func (j *file) checkOff(off, need uint64) error {
+	if off%8 != 0 || off < j.hdr.headerSize || off+need > uint64(j.size) {
+		return fmt.Errorf("%w: offset %d out of range", ErrCorrupt, off)
+	}
+	return nil
+}
+
+func (j *file) entryOffset(i uint64) (uint64, error) {
+	k := sort.Search(len(j.arrays), func(k int) bool { return j.arrays[k].start+j.arrays[k].cap > i })
+	if k == len(j.arrays) {
+		return 0, fmt.Errorf("%w: entry %d beyond the array chain", ErrCorrupt, i)
+	}
+	a := j.arrays[k]
+	var b [8]byte
+	pos := a.off + arrayFixedSize + (i-a.start)*j.itemSz
+	n, err := j.readAt(b[:j.itemSz], pos)
+	if err != nil || uint64(n) < j.itemSz {
+		return 0, fmt.Errorf("%w: entry array item %d unreadable", ErrCorrupt, i)
+	}
+	var off uint64
+	if j.itemSz == 4 {
+		off = uint64(binary.LittleEndian.Uint32(b[:4]))
+	} else {
+		off = binary.LittleEndian.Uint64(b[:8])
+	}
+	if off == 0 {
+		return 0, fmt.Errorf("%w: entry %d has no object", ErrCorrupt, i)
+	}
+	if err := j.checkOff(off, entryFixedSize); err != nil {
+		return 0, err
+	}
+	return off, nil
+}
+
+// key reads the ordering keys of entry i (seqnum, realtime) without decoding it.
+func (j *file) key(i uint64) (seqnum, realtime uint64, err error) {
+	off, err := j.entryOffset(i)
+	if err != nil {
+		return 0, 0, err
+	}
+	var b [32]byte
+	n, err := j.readAt(b[:], off)
+	if err != nil || n < 32 || b[0] != objEntry {
+		return 0, 0, fmt.Errorf("%w: entry %d unreadable", ErrCorrupt, i)
+	}
+	return binary.LittleEndian.Uint64(b[16:]), binary.LittleEndian.Uint64(b[24:]), nil
+}
+
+// firstAfter returns the index of the first entry whose seqnum (bySeq) or
+// realtime (!bySeq) is greater than v; visible() when there is none.
+func (j *file) firstAfter(v uint64, bySeq bool) (uint64, error) {
+	lo, hi := uint64(0), j.visible()
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		s, r, err := j.key(mid)
+		if err != nil {
+			return 0, err
+		}
+		k := r
+		if bySeq {
+			k = s
+		}
+		if k > v {
+			hi = mid
+		} else {
+			lo = mid + 1
+		}
+	}
+	return lo, nil
+}
+
+// arena hands out value slices from chunks owned by one batch.
+type arena struct{ cur []byte }
+
+func (a *arena) copy(v []byte) []byte {
+	if len(v) > cap(a.cur)-len(a.cur) {
+		a.cur = make([]byte, 0, max(64<<10, len(v)))
+	}
+	s := len(a.cur)
+	a.cur = append(a.cur, v...)
+	return a.cur[s:len(a.cur):len(a.cur)]
+}
+
+// readEntry decodes entry i. Values are indexed like the wanted-field list; a
+// value is either an immutable cache slice or a copy in the arena.
+func (j *file) readEntry(i uint64, a *arena, out *Entry) error {
+	off, err := j.entryOffset(i)
+	if err != nil {
+		return err
+	}
+	buf := j.ebuf
+	n, err := j.readAt(buf, off)
+	if err != nil || n < entryFixedSize {
+		return fmt.Errorf("%w: entry %d unreadable", ErrCorrupt, i)
+	}
+	size := binary.LittleEndian.Uint64(buf[8:])
+	if buf[0] != objEntry || size < entryFixedSize || size > maxEntryObject || (size-entryFixedSize)%j.entrySz != 0 {
+		return fmt.Errorf("%w: bad entry object at %d", ErrCorrupt, off)
+	}
+	if uint64(len(buf)) < size {
+		buf = make([]byte, size)
+		n, err = j.readAt(buf, off)
+		if err != nil {
+			return err
+		}
+	}
+	if uint64(n) < size {
+		return fmt.Errorf("%w: entry at %d truncated", ErrCorrupt, off)
+	}
+	le := binary.LittleEndian
+	out.Seqnum = le.Uint64(buf[16:])
+	out.Realtime = le.Uint64(buf[24:])
+	out.Monotonic = le.Uint64(buf[32:])
+	var boot [16]byte
+	copy(boot[:], buf[40:56])
+	out.BootID = hex(boot)
+	out.SeqnumID = hex(j.hdr.seqnumID)
+	for k := range out.Values {
+		out.Values[k] = nil
+	}
+	for p := uint64(entryFixedSize); p+j.entrySz <= size; p += j.entrySz {
+		var doff uint64
+		if j.hdr.compact() {
+			doff = uint64(le.Uint32(buf[p:]))
+		} else {
+			doff = le.Uint64(buf[p:])
+		}
+		idx, val, shared, err := j.field(doff)
+		if err != nil {
+			if errors.Is(err, ErrUnsupported) {
+				return err
+			}
+			j.st.FieldErrors++
+			continue
+		}
+		if idx < 0 || out.Values[idx] != nil {
+			continue
+		}
+		if shared {
+			out.Values[idx] = val
+		} else {
+			out.Values[idx] = a.copy(val)
+		}
+	}
+	return nil
+}
+
+// initLayout fixes the item sizes once the header is known: compact files use
+// 32-bit offsets (entry arrays and entry items), the regular layout 64-bit
+// offsets with a 64-bit hash beside each entry item.
+func (j *file) initLayout() {
+	j.itemSz, j.entrySz = 8, 16
+	if j.hdr.compact() {
+		j.itemSz, j.entrySz = 4, 4
+	}
+}
+
+// field returns the wanted-field index and value of data object off. shared
+// reports an immutable cache slice; otherwise val aliases a scratch buffer.
+func (j *file) field(off uint64) (idx int, val []byte, shared bool, err error) {
+	if c, ok := j.cache[off]; ok {
+		j.st.CacheHits++
+		return c.idx, c.val, true, nil
+	}
+	if err := j.checkOff(off, dataFixedReg); err != nil {
+		return -1, nil, false, err
+	}
+	buf := j.scratch
+	n, err := j.readAt(buf, off)
+	if err != nil {
+		return -1, nil, false, err
+	}
+	buf = buf[:n]
+	if n < dataFixedReg || buf[0] != objData {
+		return -1, nil, false, fmt.Errorf("%w: bad data object at %d", ErrCorrupt, off)
+	}
+	le := binary.LittleEndian
+	oflags := buf[1]
+	size := le.Uint64(buf[8:])
+	fixed := uint64(dataFixedReg)
+	if j.hdr.compact() {
+		fixed = dataFixedCmp
+	}
+	if size < fixed || off+size > uint64(j.size) {
+		return -1, nil, false, fmt.Errorf("%w: data object at %d has size %d", ErrCorrupt, off, size)
+	}
+	nEntries := le.Uint64(buf[56:])
+	plen := size - fixed
+	var payload []byte
+	switch {
+	case oflags&(objFlagXZ|objFlagLZ4) != 0:
+		return -1, nil, false, fmt.Errorf("%w: data object at %d is XZ/LZ4 compressed", ErrUnsupported, off)
+	case oflags&objFlagZstd != 0:
+		if plen > maxCompressed {
+			j.st.FieldsDropped++
+			return -1, nil, false, fmt.Errorf("%w: compressed field of %d bytes", ErrCorrupt, plen)
+		}
+		raw, err := j.payload(off+fixed, plen, buf[min(fixed, uint64(len(buf))):])
+		if err != nil {
+			return -1, nil, false, err
+		}
+		if j.zd == nil {
+			j.zd = zstd.NewDecoder()
+		}
+		j.dec, err = j.zd.Decode(j.dec[:0], raw, zstd.Limits{MaxOutput: maxDecoded})
+		if err != nil {
+			j.st.DecodeErrors++
+			return -1, nil, false, fmt.Errorf("%w: zstd field at %d: %v", ErrCorrupt, off, err)
+		}
+		payload = j.dec
+	default:
+		have := buf[min(fixed, uint64(len(buf))):]
+		eq := bytes.IndexByte(have, '=')
+		if eq < 0 && uint64(len(have)) < plen {
+			// A name longer than the peek: not a field we want.
+			return j.remember(off, nEntries, -1, nil)
+		}
+		if eq >= 0 {
+			if _, ok := j.wanted[string(have[:eq])]; !ok {
+				return j.remember(off, nEntries, -1, nil)
+			}
+		}
+		want := min(plen, uint64(eq+1)+uint64(j.maxVal))
+		if eq < 0 {
+			want = min(plen, uint64(len(have)))
+		}
+		if uint64(len(have)) >= want {
+			payload = have[:want]
+		} else {
+			if want > uint64(cap(j.scratch)) {
+				j.scratch = make([]byte, fixed+want)
+			}
+			p := j.scratch[:fixed+want]
+			m, err := j.readAt(p, off)
+			if err != nil || uint64(m) < fixed+want {
+				return -1, nil, false, fmt.Errorf("%w: data object at %d truncated", ErrCorrupt, off)
+			}
+			payload = p[fixed:]
+		}
+		if plen > want {
+			j.st.FieldsTruncated++
+		}
+	}
+	eq := bytes.IndexByte(payload, '=')
+	if eq < 0 {
+		return -1, nil, false, fmt.Errorf("%w: data object at %d has no '='", ErrCorrupt, off)
+	}
+	k, ok := j.wanted[string(payload[:eq])]
+	if !ok {
+		return j.remember(off, nEntries, -1, nil)
+	}
+	v := payload[eq+1:]
+	if len(v) > j.maxVal {
+		v = v[:j.maxVal]
+		j.st.FieldsTruncated++
+	}
+	return j.remember(off, nEntries, k, v)
+}
+
+// payload reads plen bytes at off, reusing bytes already in have.
+func (j *file) payload(off, plen uint64, have []byte) ([]byte, error) {
+	if uint64(len(have)) >= plen {
+		return have[:plen], nil
+	}
+	p := make([]byte, plen)
+	n, err := j.readAt(p, off)
+	if err != nil || uint64(n) < plen {
+		return nil, fmt.Errorf("%w: object payload at %d truncated", ErrCorrupt, off)
+	}
+	return p, nil
+}
+
+// remember caches a field decision when the object is shared by more than one
+// entry (a repeated value such as _HOSTNAME), copies the value so the cache
+// owns it, and reports whether the slice returned is the shared copy.
+func (j *file) remember(off, nEntries uint64, idx int, v []byte) (int, []byte, bool, error) {
+	if nEntries < 2 || len(v) > cacheMaxValue {
+		return idx, v, false, nil
+	}
+	if len(j.cache) >= cacheMaxEntries {
+		clear(j.cache)
+	}
+	var own []byte
+	if idx >= 0 {
+		own = append([]byte(nil), v...)
+	}
+	j.cache[off] = cached{idx: idx, val: own}
+	return idx, own, true, nil
+}
