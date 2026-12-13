@@ -149,11 +149,7 @@ func (d *decoder) frame(out, src []byte, h *frameHeader) ([]byte, []byte, error)
 			}
 			n := len(out)
 			out = slices.Grow(out, size)[:n+size]
-			fill := out[n:]
-			b := src[0]
-			for i := range fill {
-				fill[i] = b
-			}
+			fill(out[n:], src[0])
 			src = src[1:]
 		case 2:
 			if size > d.blockMax || size > len(src) {

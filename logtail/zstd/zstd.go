@@ -64,16 +64,18 @@ func (l Limits) withDefaults() Limits {
 
 // Decode decompresses every frame in src (skippable frames are skipped) and
 // appends the result to dst. MaxOutput counts only the bytes this call
-// appends. On error it returns a nil slice and one of the Err sentinels.
-// Empty input is ErrCorrupt: there is no frame to decode.
+// appends.
+//
+// Success is the nil error alone: a nil slice with a nil error is a valid
+// empty result. On error it returns dst with its length unchanged (so a
+// caller's reusable buffer survives) and one of the Err sentinels.
+// Input with no data frame is ErrCorrupt: empty input, and input made only of
+// skippable frames, both leave nothing to decode.
 func Decode(dst, src []byte, lim Limits) ([]byte, error) {
-	lim = lim.withDefaults()
-	if len(src) == 0 {
-		return nil, ErrCorrupt
-	}
 	var d *decoder
-	out, err := decodeFrames(&d, dst, src, lim)
+	out, err := decode(&d, dst, src, lim)
 	if d != nil {
+		d.lit = nil // it aliases src; a pooled decoder must not keep the caller's input alive
 		decoderPool.Put(d)
 	}
 	return out, err
@@ -81,9 +83,49 @@ func Decode(dst, src []byte, lim Limits) ([]byte, error) {
 
 var decoderPool = sync.Pool{New: func() any { return new(decoder) }}
 
+// Decoder owns its decoder state (about 150 KiB) instead of borrowing one from
+// a sync.Pool that the garbage collector may empty, so a single goroutine that
+// decodes many small frames (the journal reader) allocates it once. It is not
+// safe for concurrent use.
+type Decoder struct{ d *decoder }
+
+// NewDecoder returns a Decoder with its state allocated.
+func NewDecoder() *Decoder { return &Decoder{d: new(decoder)} }
+
+// Decode has the semantics of the package-level Decode.
+func (z *Decoder) Decode(dst, src []byte, lim Limits) ([]byte, error) {
+	out, err := decode(&z.d, dst, src, lim)
+	z.d.lit = nil
+	return out, err
+}
+
+func decode(dp **decoder, dst, src []byte, lim Limits) ([]byte, error) {
+	out, err := decodeFrames(dp, dst, src, lim.withDefaults())
+	if err != nil {
+		return dst, err
+	}
+	return out, nil
+}
+
+// fill sets every byte of buf to b by doubling copies, which the runtime turns
+// into memmove, instead of a byte loop.
+func fill(buf []byte, b byte) {
+	if len(buf) == 0 {
+		return
+	}
+	buf[0] = b
+	for n := 1; n < len(buf); n *= 2 {
+		copy(buf[n:], buf[:n])
+	}
+}
+
 func decodeFrames(dp **decoder, dst, src []byte, lim Limits) ([]byte, error) {
 	out := dst
 	base := len(dst)
+	frames := 0
+	if len(src) == 0 {
+		return nil, ErrCorrupt
+	}
 	for len(src) > 0 {
 		if len(src) < 4 {
 			return nil, ErrCorrupt
@@ -124,6 +166,10 @@ func decodeFrames(dp **decoder, dst, src []byte, lim Limits) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
+		frames++
+	}
+	if frames == 0 {
+		return nil, ErrCorrupt // only skippable frames: nothing was decoded
 	}
 	return out, nil
 }

@@ -1,5 +1,7 @@
 package zstd
 
+import "math"
+
 // Sequence-table kinds, in the order their modes appear in the section header.
 const (
 	kindLL = 0
@@ -219,7 +221,14 @@ func (d *decoder) sequences(out, src []byte) ([]byte, error) {
 
 		var off int
 		if ov > 3 {
-			off = int(ov) - 3
+			// ov is a uint32 up to 2^32-1: do the arithmetic in int64 and refuse an
+			// offset beyond the window BEFORE it becomes an int, which would go
+			// negative on a 32-bit GOARCH and slip past the guards below.
+			o := int64(ov) - 3
+			if o > d.windowSize || o > math.MaxInt32 {
+				return nil, ErrCorrupt
+			}
+			off = int(o)
 			rep[2], rep[1], rep[0] = rep[1], rep[0], off
 		} else {
 			idx := int(ov) - 1

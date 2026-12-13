@@ -254,10 +254,7 @@ func (d *decoder) literals(src []byte) ([]byte, error) {
 			return nil, ErrCorrupt
 		}
 		buf := d.scratch()[:regen]
-		b := src[hdr]
-		for i := range buf {
-			buf[i] = b
-		}
+		fill(buf, src[hdr])
 		d.lit = buf
 		return src[hdr+1:], nil
 	}
