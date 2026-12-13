@@ -3,7 +3,9 @@
 // A Tailer owns no goroutines: the caller calls Poll on its own cadence and
 // Ack once the batch is safely handed on. Each Poll costs one fstat and one
 // path stat per source and reads only the bytes appended since the last Poll
-// (pread; no subprocess, no re-read). Between Poll and Ack two cursors differ:
+// (pread; no subprocess, no re-read); a file that has grown also costs one
+// 64-byte pread to check it is still the file the cursor belongs to. Between
+// Poll and Ack two cursors differ:
 //
 //   - the read cursor, in memory, advances on every pread, and the bytes after
 //     the last newline are carried as a partial line;
@@ -65,7 +67,10 @@ type Config struct {
 	// an explicit burst.
 	PollInterval time.Duration
 	// RatePerSec caps lines admitted per second across non-security sources
-	// (0 = no cap); RateBurst is the bucket size. The buckets refill by elapsed
+	// (0 = no cap); RateBurst is the bucket size. The non-security sources
+	// SHARE this one bucket and are served in config order, so a flood in an
+	// early source (syslog) leaves a later one (kern.log) less of it: the
+	// security class is isolated from them, they are not isolated from each other. The buckets refill by elapsed
 	// time, so the admitted rate does not depend on the poll interval. They
 	// start full after a restart (in-memory by design: a cap is a flood bound,
 	// not an entitlement).
@@ -153,6 +158,12 @@ type Stats struct {
 	DroppedByProgram                                                  map[string]uint64
 	DroppedBySource                                                   map[string]uint64
 	DroppedByReason                                                   map[string]uint64
+	// DroppedBySourceReason is the pair, keyed "source:reason".
+	DroppedBySourceReason map[string]uint64
+	// GraceTimeouts counts rotated or deleted files closed because the writer
+	// did not move to the new file within RotateGrace: lines it appends to the
+	// old file afterwards are lost, so each one is a possible gap.
+	GraceTimeouts uint64
 	// Truncations are files that shrank; RotationGaps are bytes that may be
 	// lost (the saved file was gone, or a live file was replaced under us).
 	Truncations, Rotations, RotationGaps uint64
@@ -236,15 +247,19 @@ func New(cfg Config) (*Tailer, error) {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
+	if cfg.RatePerSec > 0 && cfg.RateSecurityPerSec <= 0 {
+		cfg.RateSecurityPerSec = 4 * cfg.RatePerSec
+	}
+	// Each bucket is set up from its own rate: a security-only cap
+	// (RatePerSec 0) must not be left with a zero burst that drops every line.
+	var err error
 	if cfg.RatePerSec > 0 {
-		if cfg.RateSecurityPerSec <= 0 {
-			cfg.RateSecurityPerSec = 4 * cfg.RatePerSec
-		}
-		var err error
 		if cfg.RateBurst, err = burstFor(cfg.RateBurst, cfg.RatePerSec, cfg.PollInterval); err != nil {
 			return nil, err
 		}
-		if cfg.RateSecurityBurst <= 0 && cfg.PollInterval <= 0 {
+	}
+	if cfg.RateSecurityPerSec > 0 {
+		if cfg.RateSecurityBurst <= 0 && cfg.PollInterval <= 0 && cfg.RatePerSec > 0 {
 			// An explicit RateBurst with no interval: scale it by the same
 			// factor as the rate rather than guess an interval.
 			cfg.RateSecurityBurst = int(math.Ceil(float64(cfg.RateBurst) * cfg.RateSecurityPerSec / cfg.RatePerSec))
@@ -257,6 +272,7 @@ func New(cfg Config) (*Tailer, error) {
 	t.stats.DroppedByProgram = map[string]uint64{}
 	t.stats.DroppedBySource = map[string]uint64{}
 	t.stats.DroppedByReason = map[string]uint64{}
+	t.stats.DroppedBySourceReason = map[string]uint64{}
 	seen := make(map[string]struct{}, len(cfg.Sources))
 	for _, sc := range cfg.Sources {
 		if sc.Name == "" || sc.Path == "" {
@@ -279,8 +295,9 @@ func New(cfg Config) (*Tailer, error) {
 	return t, nil
 }
 
-// burstFor picks the bucket size: an explicit burst, else rate x PollInterval
-// (at least one poll's worth), else an error: guessing the interval is how a
+// burstFor picks the bucket size: an explicit burst, else 1.5 x rate x
+// PollInterval (so a poll that runs late does not discard refill and push the
+// sustained rate below the cap), else an error: guessing the interval is how a
 // 50 lines/s cap silently became 5.
 func burstFor(burst int, rate float64, interval time.Duration) (int, error) {
 	if burst > 0 {
@@ -289,7 +306,7 @@ func burstFor(burst int, rate float64, interval time.Duration) (int, error) {
 	if interval <= 0 {
 		return 0, errors.New("logtail: a rate cap needs RateBurst or PollInterval")
 	}
-	return max(1, int(math.Ceil(rate*interval.Seconds()))), nil
+	return max(1, int(math.Ceil(rate*interval.Seconds()*1.5))), nil
 }
 
 // Poll returns the next batch, or nil when there is nothing to deliver. When a
@@ -356,6 +373,7 @@ func (t *Tailer) Stats() Stats {
 	s.DroppedByProgram = cloneCounts(t.stats.DroppedByProgram)
 	s.DroppedBySource = cloneCounts(t.stats.DroppedBySource)
 	s.DroppedByReason = cloneCounts(t.stats.DroppedByReason)
+	s.DroppedBySourceReason = cloneCounts(t.stats.DroppedBySourceReason)
 	return s
 }
 
@@ -428,6 +446,13 @@ func (t *Tailer) pollSource(s *source, b *Batch, now time.Time) error {
 			// Keep the rotated file open until the writer has moved on: the new
 			// file has data (it reopened), or nothing arrived for RotateGrace.
 			if newGrew || now.Sub(r.lastGrowth) >= t.cfg.RotateGrace {
+				if !newGrew {
+					// The writer never moved to the new file within the grace
+					// (late or failed HUP, or the path was only deleted): lines it
+					// still writes to this file after we close it are lost, so
+					// say so instead of retiring silently.
+					t.stats.GraceTimeouts++
+				}
 				t.retire(s, r, b)
 				continue
 			}
@@ -618,10 +643,7 @@ func (t *Tailer) capStart(f *os.File, off, size int64) int64 {
 // file stays open to be drained (see RotateGrace); the new file, once it
 // exists, is queued behind it.
 func (t *Tailer) checkRotation(s *source, now time.Time) error {
-	cur := s.rd[len(s.rd)-1]
-	if cur.rotated && len(s.rd) > 1 {
-		return nil // successor already queued
-	}
+	cur := s.rd[len(s.rd)-1] // the newest reader: nothing is queued behind it
 	pfi, err := os.Stat(s.cfg.Path)
 	missing := errors.Is(err, fs.ErrNotExist)
 	if err != nil && !missing {
@@ -770,6 +792,7 @@ func (t *Tailer) flushCarry(s *source, r *reader, b *Batch) {
 func (t *Tailer) drop(src, reason string) {
 	t.stats.DroppedBySource[src]++
 	t.stats.DroppedByReason[reason]++
+	t.stats.DroppedBySourceReason[src+":"+reason]++
 }
 
 // emit applies the pre-queue filter: program drop list, severity floor, repeat

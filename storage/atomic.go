@@ -169,7 +169,9 @@ func atomicWriteJSON(dst string, payload []byte, syncDir bool) error {
 		return err
 	}
 	if syncDir {
-		syncParentDir(dst)
+		// Durable means the rename survives power loss: a failed directory
+		// fsync is an error, not something to hide behind a successful write.
+		return syncParentDirErr(dst)
 	}
 	return nil
 }
@@ -187,8 +189,19 @@ func MoveAtomic(src, dst string) error {
 // syncParentDir fsyncs the directory containing path so a preceding rename is
 // durable after a crash. Best-effort — a failure here doesn't fail the write.
 func syncParentDir(path string) {
-	if d, err := os.Open(filepath.Dir(path)); err == nil {
-		_ = d.Sync()
-		_ = d.Close()
+	_ = syncParentDirErr(path)
+}
+
+// syncParentDirErr is syncParentDir that reports the failure, for the durable
+// writers that must not claim durability they did not get.
+func syncParentDirErr(path string) error {
+	d, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return err
 	}
+	syncErr := d.Sync()
+	if err := d.Close(); syncErr == nil {
+		syncErr = err
+	}
+	return syncErr
 }

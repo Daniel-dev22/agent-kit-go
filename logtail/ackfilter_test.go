@@ -324,18 +324,20 @@ func TestSecurityBucketSeparate(t *testing.T) {
 	for _, l := range b.Lines {
 		counts[l.Source]++
 	}
-	if counts["syslog"] != 10 || counts["auth"] != 40 {
-		t.Fatalf("delivered syslog=%d auth=%d, want 10/40", counts["syslog"], counts["auth"])
+	// Security bucket: 4 x 10 = 40/s, burst 1.5 x 40 x 1s = 60 (explicit RateBurst
+	// 10 for the normal bucket stays 10).
+	if counts["syslog"] != 10 || counts["auth"] != 60 {
+		t.Fatalf("delivered syslog=%d auth=%d, want 10/60", counts["syslog"], counts["auth"])
 	}
 	s := tl.Stats()
-	if s.DroppedRate != 90 || s.DroppedRateSecurity != 60 {
-		t.Fatalf("DroppedRate=%d DroppedRateSecurity=%d, want 90/60", s.DroppedRate, s.DroppedRateSecurity)
+	if s.DroppedRate != 90 || s.DroppedRateSecurity != 40 {
+		t.Fatalf("DroppedRate=%d DroppedRateSecurity=%d, want 90/40", s.DroppedRate, s.DroppedRateSecurity)
 	}
-	if s.DroppedBySource["syslog"] != 90 || s.DroppedBySource["auth"] != 60 {
-		t.Fatalf("DroppedBySource=%v, want syslog 90 auth 60", s.DroppedBySource)
+	if s.DroppedBySource["syslog"] != 90 || s.DroppedBySource["auth"] != 40 {
+		t.Fatalf("DroppedBySource=%v, want syslog 90 auth 40", s.DroppedBySource)
 	}
-	if s.DroppedByReason[ReasonRate] != 90 || s.DroppedByReason[ReasonRateSecurity] != 60 {
-		t.Fatalf("DroppedByReason=%v, want rate 90 rate_security 60", s.DroppedByReason)
+	if s.DroppedByReason[ReasonRate] != 90 || s.DroppedByReason[ReasonRateSecurity] != 40 {
+		t.Fatalf("DroppedByReason=%v, want rate 90 rate_security 40", s.DroppedByReason)
 	}
 	if err := tl.Ack(b); err != nil {
 		t.Fatal(err)
@@ -365,8 +367,9 @@ func TestRateRefillsByElapsedTime(t *testing.T) {
 	}
 	appendTo(t, path, sb.String())
 	b, err := tl.Poll()
-	if err != nil || b == nil || len(b.Lines) != 500 {
-		t.Fatalf("cycle 1 poll: %v %v, want exactly 500 lines", b, err)
+	// Default burst is 1.5 x rate x PollInterval = 750.
+	if err != nil || b == nil || len(b.Lines) != 750 {
+		t.Fatalf("cycle 1 poll: %v %v, want exactly 750 lines", b, err)
 	}
 	if err := tl.Ack(b); err != nil {
 		t.Fatal(err)
