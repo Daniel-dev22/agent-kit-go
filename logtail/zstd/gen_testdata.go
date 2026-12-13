@@ -84,6 +84,22 @@ func main() {
 		job{name: "multiblock.l1.nofcs", input: "multiblock", args: []string{"-1"}, pipe: true},
 	)
 
+	// Extended-parameter fixtures: windows and levels the default manifest
+	// leaves out. They go in manifest.ext.txt (sha size file maxwindow) because
+	// the long-window frame needs Limits.MaxWindow above the 8 MiB default.
+	// longRepeat is piped (unknown size) so the CLI keeps windowLog 27 instead
+	// of shrinking the window to a single segment; its 1 MiB period gives the
+	// long-range matcher real work.
+	longRepeat := bytes.Repeat(random, 3)
+	inputs["longrepeat"] = longRepeat
+	inputs["syslog300"] = inputs["syslog8k"][:300] // journal-field-sized object
+	extJobs := []job{
+		{name: "syslog300.l3", input: "syslog300", args: []string{"-3"}, pipe: true},
+		{name: "longrepeat.long27", input: "longrepeat", args: []string{"--long=27", "-3"}, pipe: true},
+		{name: "syslog200k.fast3", input: "syslog200k", args: []string{"--fast=3"}},
+		{name: "syslog200k.ultra22", input: "syslog200k", args: []string{"--ultra", "-22"}},
+	}
+
 	tmp, err := os.MkdirTemp("", "zstdgen")
 	check(err)
 	defer os.RemoveAll(tmp)
@@ -110,6 +126,28 @@ func main() {
 		manifest = append(manifest, fmt.Sprintf("%x %d %s", sha256.Sum256(data), len(data), file))
 	}
 	sort.Strings(manifest)
+	var ext []string
+	for _, j := range extJobs {
+		data := inputs[j.input]
+		args := append([]string{"-q", "-c"}, j.args...)
+		cmd := exec.Command("/usr/bin/zstd", args...)
+		if j.pipe {
+			cmd.Stdin = bytes.NewReader(data)
+		} else {
+			p := filepath.Join(tmp, j.input)
+			check(os.WriteFile(p, data, 0o644))
+			cmd.Args = append(cmd.Args, p)
+		}
+		var out bytes.Buffer
+		cmd.Stdout = &out
+		cmd.Stderr = os.Stderr
+		check(cmd.Run())
+		file := j.name + ".zst"
+		check(os.WriteFile(filepath.Join("testdata", file), out.Bytes(), 0o644))
+		ext = append(ext, fmt.Sprintf("%x %d %s %d", sha256.Sum256(data), len(data), file, 1<<27))
+	}
+	sort.Strings(ext)
+	check(os.WriteFile(filepath.Join("testdata", "manifest.ext.txt"), []byte(strings.Join(ext, "\n")+"\n"), 0o644))
 	check(os.WriteFile(filepath.Join("testdata", "manifest.txt"), []byte(strings.Join(manifest, "\n")+"\n"), 0o644))
 }
 
