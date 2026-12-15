@@ -27,21 +27,27 @@ const maxTemplateLen = 1024
 // slice. It allocates nothing when dst has spare capacity.
 //
 // A line holding a JSON object (one containing `{"level"`, or whose body after
-// the timestamp prefix starts with `{"`) is normalised from its level, caller and
-// msg values, in any key order. Any other line has its timestamp prefix removed,
+// the timestamp prefix is one object, optionally behind one wrapper token ending
+// in ':') is normalised from its level, caller and msg values, in any key order.
+// Text after such an object, or an object embedded mid-line, is plain text. Any other line has its timestamp prefix removed,
 // its double-quoted values replaced by "S" (except err=, error= and msg= values),
 // and is then digit/hex normalised. The template is capped at maxTemplateLen and
 // is never exactly OverflowTemplate.
 func AppendTemplate(dst []byte, msg string) []byte {
 	start := len(dst)
+	if len(msg) > maxInputLen {
+		msg = msg[:cutRuneBoundary(msg, maxInputLen)]
+	}
 	body := stripSyslogPrefix(msg)
 	// obj is the JSON object to read; pre is the text before it that is kept
 	// (a wrapper such as "app[1234]: "). A `{"level"` object drops everything
-	// before it, as the measured rule R6 does.
+	// before it, as the measured rule R6 does. Any other object is read only when
+	// it is the whole body, optionally behind a prefix whose last token ends in ':';
+	// text before or after an embedded object stays plain text.
 	obj, pre := "", ""
 	if i := strings.Index(msg, jsonMarker); i >= 0 {
 		obj = msg[i:]
-	} else if j := strings.Index(body, `{"`); j >= 0 {
+	} else if j := strings.Index(body, `{"`); j >= 0 && wrapperOnly(body[:j]) && objectIsWholeTail(body[j:]) {
 		obj, pre = body[j:], body[:j]
 	}
 	jsonDone := false
@@ -54,15 +60,48 @@ func AppendTemplate(dst []byte, msg string) []byte {
 	collapsed := collapseHexRuns(dst[start:])
 	n := len(collapsed)
 	if n > maxTemplateLen {
-		n = maxTemplateLen
-		for n > 0 && !utf8.RuneStart(collapsed[n]) {
-			n--
-		}
+		n = cutRuneBoundary(collapsed, maxTemplateLen)
 	}
 	if string(collapsed[:n]) == OverflowTemplate {
 		return append(dst[:start+n], '.')
 	}
 	return dst[:start+n]
+}
+
+// maxInputLen bounds the bytes of a line that are normalised, so one huge line
+// cannot grow a reused dst without limit. The normalised form of a prefix of a
+// line is deterministic, so the cut is part of the rule, not a loss of identity
+// for any line short enough to matter (a template is capped at 1024 anyway).
+const maxInputLen = 32 << 10
+
+// cutRuneBoundary returns the largest index <= n at which s can be cut without
+// splitting a UTF-8 sequence. It backs up at most utf8.UTFMax-1 bytes; binary
+// junk with no rune start inside that window is cut at n.
+func cutRuneBoundary[T ~string | ~[]byte](s T, n int) int {
+	if n >= len(s) {
+		return len(s)
+	}
+	for k := 0; k < utf8.UTFMax-1 && k < n; k++ {
+		if utf8.RuneStart(s[n-k]) {
+			return n - k
+		}
+	}
+	return n
+}
+
+// wrapperOnly reports whether pre is empty or ends in a token ending in ':'
+// (such as "app[812]: " or "ubuntu app[812]: "): the text kept in front of an
+// embedded JSON object is a log-line prefix, never a sentence or a key= value.
+func wrapperOnly(pre string) bool {
+	pre = strings.TrimRight(pre, " ")
+	return pre == "" || strings.HasSuffix(pre, ":")
+}
+
+// objectIsWholeTail reports whether the JSON object at the start of s closes and
+// nothing but spaces follows it, so no trailing key=value text is discarded.
+func objectIsWholeTail(s string) bool {
+	end := skipValue(s, 0)
+	return end >= 0 && skipSpace(s, end) == len(s)
 }
 
 // TemplateID returns a deterministic 64-bit id for a template: FNV-1a over its
@@ -302,12 +341,15 @@ func keyEndsHead(head, key string) bool {
 
 // stripSyslogPrefix removes a leading timestamp-and-host prefix, and nothing else:
 //
-//	RFC3339/ISO  "2006-01-02T15:04:05Z host "        (2 tokens)
-//	ISO split    "2006-01-02 15:04:05 host "         (3 tokens)
-//	BSD syslog   "Jan  2 15:04:05 host "             (4 tokens)
+//	RFC3339      "2006-01-02T15:04:05Z host "        (host dropped if hostname-shaped)
+//	CRI/docker   "2006-01-02T15:04:05Z stdout F "    (stream and flag dropped)
+//	ISO split    "2006-01-02 15:04:05 host "         (clock, then host if hostname-shaped)
+//	BSD syslog   "Jan  2 15:04:05[.fff] host "       (4 tokens)
 //
 // A line whose first token is not a timestamp is returned unchanged, so a leading
-// word or key=value is never dropped. Tokens are separated by one or more spaces.
+// word or key=value is never dropped; a token after the timestamp that is not
+// hostname-shaped (see dropHost) is never dropped either. Tokens are separated by
+// one or more spaces.
 func stripSyslogPrefix(s string) string {
 	t1, rest := nextToken(s)
 	switch {
@@ -318,15 +360,19 @@ func stripSyslogPrefix(s string) string {
 		if len(clock) < 8 || clock[2] != ':' || clock[5] != ':' {
 			return s
 		}
-		return r
+		return dropHost(r)
 	case isISODate(t1):
-		// "2006-01-02T15:04:05Z host ...": drop the host unless the second token
-		// is a level word (an app line without a host).
-		host, r := nextToken(rest)
-		if isLevelWord(host) {
+		// "2006-01-02T15:04:05Z host ...": drop the host only when token 2 is
+		// shaped like one. The CRI/docker form "<ts> stdout F msg" drops the
+		// stream and partial flag instead.
+		tok, r := nextToken(rest)
+		if tok == "stdout" || tok == "stderr" {
+			if flag, r2 := nextToken(r); flag == "F" || flag == "P" {
+				return r2
+			}
 			return rest
 		}
-		return r
+		return dropHost(rest)
 	case isBSDMonth(t1):
 		day, r := nextToken(rest)
 		clock, r2 := nextToken(r)
@@ -338,10 +384,41 @@ func stripSyslogPrefix(s string) string {
 	return s
 }
 
+// dropHost drops the first token of s only when it is shaped like a hostname:
+// letters, digits, '.' and '-' with at least one digit, '-' or '.', and not a
+// level word. A bare word ("Started", "ready", "ubuntu") is kept: a hostless
+// line must never lose its first real word, and a constant host word costs one
+// template per distinct host, which is bounded by the fleet.
+func dropHost(s string) string {
+	tok, r := nextToken(s)
+	if isHostShaped(tok) {
+		return r
+	}
+	return s
+}
+
+func isHostShaped(t string) bool {
+	if t == "" || !(isDigit(t[0]) || (t[0] >= 'a' && t[0] <= 'z') || (t[0] >= 'A' && t[0] <= 'Z')) || isLevelWord(t) {
+		return false
+	}
+	marked := false
+	for i := 0; i < len(t); i++ {
+		c := t[i]
+		switch {
+		case isDigit(c) || c == '-' || c == '.':
+			marked = true
+		case (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'):
+		default:
+			return false
+		}
+	}
+	return marked
+}
+
 // isLevelWord reports whether t is a bare severity word, optionally bracketed.
 func isLevelWord(t string) bool {
-	t = strings.TrimSuffix(strings.TrimPrefix(t, "["), "]")
-	for _, w := range [...]string{"TRACE", "DEBUG", "INFO", "NOTICE", "WARN", "WARNING", "ERROR", "ERR", "FATAL", "CRITICAL", "PANIC"} {
+	t = strings.TrimSuffix(strings.TrimSuffix(strings.TrimPrefix(t, "["), ":"), "]")
+	for _, w := range [...]string{"TRACE", "DEBUG", "INFO", "NOTICE", "WARN", "WARNING", "ERROR", "ERR", "FATAL", "CRITICAL", "PANIC", "DBG", "INF", "WRN"} {
 		if strings.EqualFold(t, w) {
 			return true
 		}
@@ -403,8 +480,23 @@ func isDayOfMonth(t string) bool {
 	return (len(t) == 1 && isDigit(t[0])) || (len(t) == 2 && isDigit(t[0]) && isDigit(t[1]))
 }
 
-// isClock matches hh:mm:ss.
+// isClock matches hh:mm:ss with an optional .fff or ,fff fraction
+// (journalctl short-precise).
 func isClock(t string) bool {
-	return len(t) == 8 && t[2] == ':' && t[5] == ':' &&
-		isDigit(t[0]) && isDigit(t[1]) && isDigit(t[3]) && isDigit(t[4]) && isDigit(t[6]) && isDigit(t[7])
+	if len(t) < 8 || t[2] != ':' || t[5] != ':' ||
+		!isDigit(t[0]) || !isDigit(t[1]) || !isDigit(t[3]) || !isDigit(t[4]) || !isDigit(t[6]) || !isDigit(t[7]) {
+		return false
+	}
+	if len(t) == 8 {
+		return true
+	}
+	if len(t) < 10 || (t[8] != '.' && t[8] != ',') {
+		return false
+	}
+	for i := 9; i < len(t); i++ {
+		if !isDigit(t[i]) {
+			return false
+		}
+	}
+	return true
 }
