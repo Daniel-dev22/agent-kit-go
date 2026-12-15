@@ -35,15 +35,18 @@ const maxTemplateLen = 1024
 func AppendTemplate(dst []byte, msg string) []byte {
 	start := len(dst)
 	body := stripSyslogPrefix(msg)
-	obj := ""
+	// obj is the JSON object to read; pre is the text before it that is kept
+	// (a wrapper such as "app[1234]: "). A `{"level"` object drops everything
+	// before it, as the measured rule R6 does.
+	obj, pre := "", ""
 	if i := strings.Index(msg, jsonMarker); i >= 0 {
 		obj = msg[i:]
-	} else if strings.HasPrefix(body, `{"`) {
-		obj = body
+	} else if j := strings.Index(body, `{"`); j >= 0 {
+		obj, pre = body[j:], body[:j]
 	}
 	jsonDone := false
 	if obj != "" {
-		dst, jsonDone = appendJSONPreNormalise(dst, obj)
+		dst, jsonDone = appendJSONPreNormalise(dst, pre, obj)
 	}
 	if !jsonDone {
 		dst = appendPlainPreNormalise(dst, body)
@@ -129,11 +132,12 @@ func isHex(c byte) bool {
 // appendJSONPreNormalise appends "<level> <caller> <msg>" and reports true, or
 // appends nothing and reports false when the object has none of the three keys
 // as a string (then the caller normalises the line as plain text).
-func appendJSONPreNormalise(dst []byte, obj string) ([]byte, bool) {
+func appendJSONPreNormalise(dst []byte, pre, obj string) ([]byte, bool) {
 	level, caller, msg := jsonFields(obj)
 	if level == "" && caller == "" && msg == "" {
 		return dst, false
 	}
+	dst = appendPlainPreNormalise(dst, pre)
 	dst = append(dst, level...)
 	dst = append(dst, ' ')
 	dst = append(dst, caller...)

@@ -94,6 +94,11 @@ func TestAppendTemplate(t *testing.T) {
 			want: "INFO  cache warmed",
 		},
 		{
+			name: "JSON object behind a wrapper token keeps the wrapper and reads msg",
+			msg:  `2026-12-14T09:30:00Z node-a app[812]: {"time":"t","level":"INFO","msg":"sync offline"}`,
+			want: `app[N]: INFO  sync offline`,
+		},
+		{
 			name: "JSON object with none of level, caller, msg falls back to plain",
 			msg:  `{"a":"b","n":5}`,
 			want: `{"S":"S","S":N}`,
@@ -168,6 +173,7 @@ func TestErrValuesNeverShareTemplate(t *testing.T) {
 		{`ERROR err=timeout waiting for lock`, `ERROR err=refused waiting for lock`},
 		{`ansible-ansible.legacy.file Invoked with X`, `ansible-ansible.legacy.copy Invoked with X`},
 		{`{"time":"t","level":"INFO","msg":"cache warmed"}`, `{"time":"t","level":"ERROR","msg":"db down"}`},
+		{`app[1]: {"time":"t","level":"INFO","msg":"sync offline"}`, `app[1]: {"time":"t","level":"INFO","msg":"sync online"}`},
 		{`level=warn msg="retry scheduled" err="EOF"`, `level=warn msg="retry scheduled" err="EPIPE"`},
 	}
 	if len(pairs) == 0 {
