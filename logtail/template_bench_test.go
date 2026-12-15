@@ -3,10 +3,10 @@ package logtail
 import "testing"
 
 // benchJSONLine is a realistic ~300-byte structured line (etcd-style).
-const benchJSONLine = `{"level":"info","ts":"2026-12-14T09:30:01.123456Z","caller":"etcdserver/raft.go:372","msg":"sending snapshot to follower","from":"8e9e05c52164694d","to":"d2c1f4a0b9e83c71","index":1048576,"term":7,"bytes":24117248,"duration_ms":183.42,"peer":"10.0.0.12:2380","request_id":"req-0042","sha256":"c0ffee0123456789abcdef0123456789abcdef0123456789abcdef0123456789"}`
+const benchJSONLine = `{"level":"info","ts":"2026-12-14T09:30:01.123456Z","caller":"etcdserver/raft.go:372","msg":"sending snapshot to follower","from":"8e9e05c52164694d","to":"d2c1f4a0b9e83c71","index":1048576,"term":7,"bytes":24117248,"duration_ms":183.42,"peer":"192.0.2.12:2380","request_id":"req-0042","sha256":"c0ffee0123456789abcdef0123456789abcdef0123456789abcdef0123456789"}`
 
 // benchPlainLine is a realistic ~300-byte syslog-prefixed line with quoted values.
-const benchPlainLine = `nuc01 sshd[812]: Accepted publickey for daniel from 10.0.0.5 port 51234 ssh2: RSA SHA256:abc123def456 user="daniel" err="timeout after 30s on 10.0.0.7" msg="session 4471 opened for user root by (uid=0)" error="none" code="E42" pid=9918 ts=2026-12-14T09:30:01Z`
+const benchPlainLine = `2026-12-14T09:30:01Z node-a sshd[812]: Accepted publickey for alice from 192.0.2.5 port 51234 ssh2: RSA SHA256:abc123def456 user="alice" err="timeout after 30s on 192.0.2.7" msg="session 4471 opened for user root by (uid=0)" error="none" code="E42" pid=9918 ts=2026-12-14T09:30:01Z`
 
 func BenchmarkTemplateJSON(b *testing.B) {
 	b.ReportAllocs()

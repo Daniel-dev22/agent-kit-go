@@ -30,32 +30,32 @@ func TestAppendTemplate(t *testing.T) {
 		},
 		{
 			name: "syslog prefix stripped, err= value kept and digit-normalised",
-			msg:  `nuc01 sshd[812]: login ok user="daniel" err="x 12"`,
+			msg:  `2026-12-14T09:30:00Z node-a login ok user="alice" err="x 12"`,
 			want: `login ok user="S" err="x N"`,
 		},
 		{
 			name: "syslog prefix stripped, other quoted value replaced",
-			msg:  `nuc01 sshd[812]: login ok user="daniel" err="y 12"`,
+			msg:  `2026-12-14T09:30:00Z node-a login ok user="alice" err="y 12"`,
 			want: `login ok user="S" err="y N"`,
 		},
 		{
 			name: "error= and msg= values kept, other quoted value replaced",
-			msg:  `nuc01 sshd[812]: error="disk full 500" msg="retry 3" code="E42"`,
+			msg:  `2026-12-14T09:30:00Z node-a error="disk full 500" msg="retry 3" code="E42"`,
 			want: `error="disk full N" msg="retry N" code="S"`,
 		},
 		{
 			name: "escaped quote inside a string does not end it",
-			msg:  `nuc01 app: note="say \"hi\" now" err="a"`,
+			msg:  `2026-12-14T09:30:00Z node-a note="say \"hi\" now" err="a"`,
 			want: `note="S" err="a"`,
 		},
 		{
 			name: "unbalanced quote copies the rest of the line",
-			msg:  `nuc01 app: value="unterminated 77`,
+			msg:  `2026-12-14T09:30:00Z node-a value="unterminated 77`,
 			want: `value="unterminated N`,
 		},
 		{
 			name: "hex run of 7 collapses digits, run of 8 becomes X",
-			msg:  `nuc01 app: id=abcdef1 req=abcdef12`,
+			msg:  `2026-12-14T09:30:00Z node-a id=abcdef1 req=abcdef12`,
 			want: "id=abcdefN req=X",
 		},
 		{
@@ -65,7 +65,7 @@ func TestAppendTemplate(t *testing.T) {
 		},
 		{
 			name: "prefix with digits and no quotes",
-			msg:  `nuc01 app: login 42`,
+			msg:  `2026-12-14T09:30:00Z node-a login 42`,
 			want: "login N",
 		},
 		{
@@ -83,6 +83,71 @@ func TestAppendTemplate(t *testing.T) {
 			msg:  ``,
 			want: ``,
 		},
+		{
+			name: "slog JSON keeps level and msg in any key order",
+			msg:  `{"time":"2026-12-14T09:30:00Z","level":"ERROR","msg":"db down 3"}`,
+			want: "ERROR  db down N",
+		},
+		{
+			name: "slog JSON behind a timestamp prefix",
+			msg:  `2026-12-14T09:30:00Z node-a {"time":"t","level":"INFO","msg":"cache warmed"}`,
+			want: "INFO  cache warmed",
+		},
+		{
+			name: "JSON object with none of level, caller, msg falls back to plain",
+			msg:  `{"a":"b","n":5}`,
+			want: `{"S":"S","S":N}`,
+		},
+		{
+			name: "logfmt level first with a spaced quoted msg is not cut through",
+			msg:  `level=warn msg="retry scheduled" user="alice" err="EOF"`,
+			want: `level=warn msg="retry scheduled" user="S" err="EOF"`,
+		},
+		{
+			name: "no timestamp: leading words are kept",
+			msg:  `ERROR err=timeout waiting for lock`,
+			want: `ERROR err=timeout waiting for lock`,
+		},
+		{
+			name: "ansible module name is kept",
+			msg:  `ansible-ansible.legacy.file Invoked with path=/x`,
+			want: `ansible-ansible.legacy.file Invoked with path=/x`,
+		},
+		{
+			name: "BSD syslog prefix including the host is stripped",
+			msg:  `Dec  4 09:30:00 node-a sshd[812]: session closed`,
+			want: `sshd[N]: session closed`,
+		},
+		{
+			name: "ISO date and time split across tokens: only the time is dropped",
+			msg:  `2026-12-14 09:30:00,412 ERROR [app.pay] charge failed`,
+			want: `ERROR [app.pay] charge failed`,
+		},
+		{
+			name: "RFC3339 then a level word: no host to drop",
+			msg:  `2026-12-14T09:30:00.001Z INFO  server: ready`,
+			want: `INFO  server: ready`,
+		},
+		{
+			name: "timestamp prefix with extra spaces",
+			msg:  `2026-12-14T09:30:00Z  node-a  ready`,
+			want: `ready`,
+		},
+		{
+			name: "timestamp and host only has an empty template",
+			msg:  `2026-12-14T09:30:00Z node-a`,
+			want: ``,
+		},
+		{
+			name: "stderr= and submsg= are not kept values",
+			msg:  `stderr="boom 1" submsg="x" msg="kept 2"`,
+			want: `stderr="S" submsg="S" msg="kept N"`,
+		},
+		{
+			name: "a real line that normalises to the overflow text is disambiguated",
+			msg:  `<overflow>`,
+			want: `<overflow>.`,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -99,7 +164,11 @@ func TestAppendTemplate(t *testing.T) {
 // template. The pair count is asserted non-zero so the check cannot pass vacuously.
 func TestErrValuesNeverShareTemplate(t *testing.T) {
 	pairs := []struct{ a, b string }{
-		{`nuc01 sshd[812]: login ok user="daniel" err="x 12"`, `nuc01 sshd[812]: login ok user="daniel" err="y 12"`},
+		{`2026-12-14T09:30:00Z node-a login ok user="alice" err="x 12"`, `2026-12-14T09:30:00Z node-a login ok user="alice" err="y 12"`},
+		{`ERROR err=timeout waiting for lock`, `ERROR err=refused waiting for lock`},
+		{`ansible-ansible.legacy.file Invoked with X`, `ansible-ansible.legacy.copy Invoked with X`},
+		{`{"time":"t","level":"INFO","msg":"cache warmed"}`, `{"time":"t","level":"ERROR","msg":"db down"}`},
+		{`level=warn msg="retry scheduled" err="EOF"`, `level=warn msg="retry scheduled" err="EPIPE"`},
 	}
 	if len(pairs) == 0 {
 		t.Fatal("negative control has no seeded pairs")

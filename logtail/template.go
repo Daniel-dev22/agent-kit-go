@@ -1,6 +1,9 @@
 package logtail
 
-import "strings"
+import (
+	"strings"
+	"unicode/utf8"
+)
 
 // OverflowTemplate is the template reported for lines folded into the overflow bucket.
 const OverflowTemplate = "<overflow>"
@@ -16,22 +19,47 @@ const (
 	hexRunX            = 8 // hex runs at least this long collapse to a single 'X'
 )
 
+// maxTemplateLen bounds one template so a huge line cannot become a huge
+// dictionary row. The cut never splits a UTF-8 sequence.
+const maxTemplateLen = 1024
+
 // AppendTemplate appends the template of msg to dst and returns the extended
 // slice. It allocates nothing when dst has spare capacity.
 //
-// A JSON line (one containing `{"level"`) is normalised from its level, caller
-// and msg values. Any other line has its syslog-style two-token prefix removed,
+// A line holding a JSON object (one containing `{"level"`, or whose body after
+// the timestamp prefix starts with `{"`) is normalised from its level, caller and
+// msg values, in any key order. Any other line has its timestamp prefix removed,
 // its double-quoted values replaced by "S" (except err=, error= and msg= values),
-// and is then digit/hex normalised.
+// and is then digit/hex normalised. The template is capped at maxTemplateLen and
+// is never exactly OverflowTemplate.
 func AppendTemplate(dst []byte, msg string) []byte {
 	start := len(dst)
+	body := stripSyslogPrefix(msg)
+	obj := ""
 	if i := strings.Index(msg, jsonMarker); i >= 0 {
-		dst = appendJSONPreNormalise(dst, msg[i:])
-	} else {
-		dst = appendPlainPreNormalise(dst, msg)
+		obj = msg[i:]
+	} else if strings.HasPrefix(body, `{"`) {
+		obj = body
+	}
+	jsonDone := false
+	if obj != "" {
+		dst, jsonDone = appendJSONPreNormalise(dst, obj)
+	}
+	if !jsonDone {
+		dst = appendPlainPreNormalise(dst, body)
 	}
 	collapsed := collapseHexRuns(dst[start:])
-	return dst[:start+len(collapsed)]
+	n := len(collapsed)
+	if n > maxTemplateLen {
+		n = maxTemplateLen
+		for n > 0 && !utf8.RuneStart(collapsed[n]) {
+			n--
+		}
+	}
+	if string(collapsed[:n]) == OverflowTemplate {
+		return append(dst[:start+n], '.')
+	}
+	return dst[:start+n]
 }
 
 // TemplateID returns a deterministic 64-bit id for a template: FNV-1a over its
@@ -98,13 +126,19 @@ func isHex(c byte) bool {
 	return isDigit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
 }
 
-func appendJSONPreNormalise(dst []byte, obj string) []byte {
+// appendJSONPreNormalise appends "<level> <caller> <msg>" and reports true, or
+// appends nothing and reports false when the object has none of the three keys
+// as a string (then the caller normalises the line as plain text).
+func appendJSONPreNormalise(dst []byte, obj string) ([]byte, bool) {
 	level, caller, msg := jsonFields(obj)
+	if level == "" && caller == "" && msg == "" {
+		return dst, false
+	}
 	dst = append(dst, level...)
 	dst = append(dst, ' ')
 	dst = append(dst, caller...)
 	dst = append(dst, ' ')
-	return append(dst, msg...)
+	return append(dst, msg...), true
 }
 
 // jsonFields reads the raw string values of the top-level level, caller and msg
@@ -220,8 +254,7 @@ func closingQuote(s string, open int) int {
 	return -1
 }
 
-func appendPlainPreNormalise(dst []byte, msg string) []byte {
-	s := stripSyslogPrefix(msg)
+func appendPlainPreNormalise(dst []byte, s string) []byte {
 	for i := 0; i < len(s); {
 		q := strings.IndexByte(s[i:], '"')
 		if q < 0 {
@@ -247,26 +280,127 @@ func appendPlainPreNormalise(dst []byte, msg string) []byte {
 // error= or msg=, in which case its text is kept for normalisation.
 func keptValue(s string, open int) bool {
 	head := s[:open]
-	return strings.HasSuffix(head, "err=") ||
-		strings.HasSuffix(head, "msg=") ||
-		strings.HasSuffix(head, "error=")
+	return keyEndsHead(head, "err=") || keyEndsHead(head, "msg=") || keyEndsHead(head, "error=")
 }
 
-// stripSyslogPrefix removes a leading `<token> <token> ` (regex ^\S+ \S+ ), where
-// each token is a non-empty run of non-space bytes. It strips nothing when the
-// line does not start with that shape.
+// keyEndsHead reports whether head ends with key as a whole key: it is the whole
+// head or is preceded by a non-identifier byte (so stderr= and submsg= do not match).
+func keyEndsHead(head, key string) bool {
+	if !strings.HasSuffix(head, key) {
+		return false
+	}
+	if len(head) == len(key) {
+		return true
+	}
+	c := head[len(head)-len(key)-1]
+	return !(isDigit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '.' || c == '-')
+}
+
+// stripSyslogPrefix removes a leading timestamp-and-host prefix, and nothing else:
+//
+//	RFC3339/ISO  "2006-01-02T15:04:05Z host "        (2 tokens)
+//	ISO split    "2006-01-02 15:04:05 host "         (3 tokens)
+//	BSD syslog   "Jan  2 15:04:05 host "             (4 tokens)
+//
+// A line whose first token is not a timestamp is returned unchanged, so a leading
+// word or key=value is never dropped. Tokens are separated by one or more spaces.
 func stripSyslogPrefix(s string) string {
-	t1 := strings.IndexByte(s, ' ')
-	if t1 <= 0 {
-		return s
+	t1, rest := nextToken(s)
+	switch {
+	case isISODate(t1) && len(t1) == 10:
+		// "2006-01-02 15:04:05[,ms]": drop the time token only; the next token
+		// may be a level or a message word, never assumed to be a host.
+		clock, r := nextToken(rest)
+		if len(clock) < 8 || clock[2] != ':' || clock[5] != ':' {
+			return s
+		}
+		return r
+	case isISODate(t1):
+		// "2006-01-02T15:04:05Z host ...": drop the host unless the second token
+		// is a level word (an app line without a host).
+		host, r := nextToken(rest)
+		if isLevelWord(host) {
+			return rest
+		}
+		return r
+	case isBSDMonth(t1):
+		day, r := nextToken(rest)
+		clock, r2 := nextToken(r)
+		if !isDayOfMonth(day) || !isClock(clock) {
+			return s
+		}
+		return dropTokens(r2, 1)
 	}
-	t2 := t1 + 1
-	end := t2
-	for end < len(s) && s[end] != ' ' {
-		end++
+	return s
+}
+
+// isLevelWord reports whether t is a bare severity word, optionally bracketed.
+func isLevelWord(t string) bool {
+	t = strings.TrimSuffix(strings.TrimPrefix(t, "["), "]")
+	for _, w := range [...]string{"TRACE", "DEBUG", "INFO", "NOTICE", "WARN", "WARNING", "ERROR", "ERR", "FATAL", "CRITICAL", "PANIC"} {
+		if strings.EqualFold(t, w) {
+			return true
+		}
 	}
-	if end == t2 || end >= len(s) {
-		return s
+	return false
+}
+
+// dropTokens skips n space-separated tokens (and the spaces after each) and
+// returns the remainder, or "" if the line ends first, so a bare prefix has an
+// empty template instead of leaking its host.
+func dropTokens(s string, n int) string {
+	for ; n > 0; n-- {
+		_, s = nextToken(s)
 	}
-	return s[end+1:]
+	return s
+}
+
+// nextToken returns the first space-delimited token of s and the text after the
+// spaces that follow it.
+func nextToken(s string) (tok, rest string) {
+	i := 0
+	for i < len(s) && s[i] == ' ' {
+		i++
+	}
+	s = s[i:]
+	j := strings.IndexByte(s, ' ')
+	if j < 0 {
+		return s, ""
+	}
+	k := j
+	for k < len(s) && s[k] == ' ' {
+		k++
+	}
+	return s[:j], s[k:]
+}
+
+// isISODate matches ^\d{4}-\d\d-\d\d (then 'T' or end of a 10-byte date token).
+func isISODate(t string) bool {
+	if len(t) < 10 || t[4] != '-' || t[7] != '-' {
+		return false
+	}
+	for _, p := range [...]int{0, 1, 2, 3, 5, 6, 8, 9} {
+		if !isDigit(t[p]) {
+			return false
+		}
+	}
+	return len(t) == 10 || t[10] == 'T'
+}
+
+func isBSDMonth(t string) bool {
+	switch t {
+	case "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec":
+		return true
+	}
+	return false
+}
+
+func isDayOfMonth(t string) bool {
+	return (len(t) == 1 && isDigit(t[0])) || (len(t) == 2 && isDigit(t[0]) && isDigit(t[1]))
+}
+
+// isClock matches hh:mm:ss.
+func isClock(t string) bool {
+	return len(t) == 8 && t[2] == ':' && t[5] == ':' &&
+		isDigit(t[0]) && isDigit(t[1]) && isDigit(t[3]) && isDigit(t[4]) && isDigit(t[6]) && isDigit(t[7])
 }
