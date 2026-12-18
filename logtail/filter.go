@@ -131,8 +131,14 @@ func (f *filter) admit(src SourceConfig, line []byte) (Info, verdict) {
 	if _, drop := f.drop[info.Program]; drop && info.Program != "" {
 		return info, dropProgram
 	}
-	if !src.Security && info.Severity != SevUnknown && info.Severity < f.min {
-		return info, dropSeverity
+	if !src.Security && info.Severity != SevUnknown {
+		floor := f.min
+		if src.MinSeverity != SevUnknown {
+			floor = src.MinSeverity
+		}
+		if info.Severity < floor {
+			return info, dropSeverity
+		}
 	}
 	if info.Key == nil {
 		info.Key = line
