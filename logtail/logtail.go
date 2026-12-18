@@ -48,6 +48,11 @@ type SourceConfig struct {
 	// Security marks a source (auth.log) that bypasses the severity floor and
 	// draws on its own, separate rate bucket.
 	Security bool
+	// MinSeverity overrides the tailer-wide Config.MinSeverity floor for this
+	// source only. SevUnknown (the zero value) keeps the tailer floor, so an
+	// existing config is unchanged. It is ignored for a Security source, which
+	// is never floored.
+	MinSeverity Severity
 }
 
 // Config configures a Tailer. Zero values take the documented defaults.
