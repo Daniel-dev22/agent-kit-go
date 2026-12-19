@@ -1,0 +1,163 @@
+package logfields
+
+import "bytes"
+
+// parseKV captures the wanted keys from a "k=v k2="quoted v" k3=['a', 'b']"
+// message (klog, kernel audit, ansible "Invoked with", logfmt).
+//
+// Grammar, applied left to right over space-separated tokens:
+//   - a token with no '=' is free text and skipped; a leading quoted string
+//     with no '=' after it (klog's message) is skipped as one token;
+//   - the key runs to the FIRST '='; any later '=' belongs to the value;
+//   - a value starting with '"' runs to the next unescaped quote, with
+//     backslash escapes (decoded into scratch only when a backslash is present);
+//   - a value starting with '[' or '{' runs to its balanced close, string-aware
+//     (ansible renders lists as ['a', 'b']);
+//   - any other value runs to the next space.
+//
+// A quote or bracket left open by the end of the line is a TRUNCATED tail
+// (long lines are cut): earlier captures are kept and Fields.Trunc is set.
+// Hit when at least one wanted key was captured, else Miss; kv never returns
+// Fail, because free text is a normal body and not a parse error.
+func parseKV(msg []byte, ks *keySet, maxDepth int, out *Fields) Result {
+	n0 := out.N
+	i := 0
+	for i < len(msg) {
+		for i < len(msg) && msg[i] == ' ' {
+			i++
+		}
+		if i >= len(msg) {
+			break
+		}
+		if msg[i] == '"' { // klog-style leading message, or a quoted free token
+			e, _, ok := scanString(msg, i+1)
+			if !ok {
+				out.Trunc = true
+				break
+			}
+			if e+1 < len(msg) && msg[e+1] == '=' { // a quoted KEY is not supported; skip it
+				i = e + 2
+				i = skipKVValue(msg, i, maxDepth)
+				continue
+			}
+			i = e + 1
+			continue
+		}
+		ks0 := i
+		for i < len(msg) && msg[i] != ' ' && msg[i] != '=' {
+			i++
+		}
+		if i >= len(msg) || msg[i] != '=' { // bare word: free text
+			continue
+		}
+		key := msg[ks0:i]
+		i++ // past '='
+		name, want := ks.lookup(key)
+		if i >= len(msg) { // "k=" at end of line: empty value
+			if want {
+				out.add(name, msg[i:i])
+			}
+			break
+		}
+		switch msg[i] {
+		case '"':
+			e, esc, ok := scanString(msg, i+1)
+			if !ok {
+				out.Trunc = true
+				i = len(msg)
+				continue
+			}
+			if want {
+				v := msg[i+1 : e]
+				if esc {
+					var uok bool
+					if v, uok = out.unescape(v); !uok {
+						v = msg[i+1 : e] // unknown escape: keep it verbatim
+					}
+				}
+				out.add(name, v)
+			}
+			i = e + 1
+		case '[', '{':
+			j, ok := skipBracket(msg, i, maxDepth)
+			if !ok {
+				out.Trunc = true
+				i = len(msg)
+				continue
+			}
+			if want {
+				out.add(name, msg[i:j])
+			}
+			i = j
+		default:
+			j := i
+			for j < len(msg) && msg[j] != ' ' {
+				j++
+			}
+			if want {
+				out.add(name, msg[i:j])
+			}
+			i = j
+		}
+	}
+	if out.N > n0 {
+		return Hit
+	}
+	return Miss
+}
+
+// skipKVValue skips one value (used after an unsupported quoted key).
+func skipKVValue(msg []byte, i, maxDepth int) int {
+	if i >= len(msg) {
+		return i
+	}
+	switch msg[i] {
+	case '"':
+		if e, _, ok := scanString(msg, i+1); ok {
+			return e + 1
+		}
+		return len(msg)
+	case '[', '{':
+		if j, ok := skipBracket(msg, i, maxDepth); ok {
+			return j
+		}
+		return len(msg)
+	}
+	if j := bytes.IndexByte(msg[i:], ' '); j >= 0 {
+		return i + j
+	}
+	return len(msg)
+}
+
+// skipBracket skips a balanced [..] or {..} value. Single- and double-quoted
+// strings inside are honoured (a Python repr uses single quotes).
+func skipBracket(b []byte, i, maxDepth int) (int, bool) {
+	depth := 0
+	for k := i; k < len(b); k++ {
+		switch b[k] {
+		case '"', '\'':
+			q := b[k]
+			k++
+			for k < len(b) && b[k] != q {
+				if b[k] == '\\' {
+					k++
+				}
+				k++
+			}
+			if k >= len(b) {
+				return 0, false
+			}
+		case '[', '{':
+			depth++
+			if depth > maxDepth {
+				return 0, false
+			}
+		case ']', '}':
+			depth--
+			if depth == 0 {
+				return k + 1, true
+			}
+		}
+	}
+	return 0, false
+}

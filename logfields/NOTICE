@@ -1,0 +1,26 @@
+logfields NOTICE
+
+This package is original code under the module's license. It adopts NAMES and
+OPTION SPELLINGS (not code) from the following Apache-2.0 projects, read at the
+pinned commits below:
+
+- Elastic Beats, https://github.com/elastic/beats @ 7bf1953c3a58f8c0adf31678186285f98c7f2070
+  (Apache-2.0 outside x-pack; LICENSE.txt). Used: the dissect processor's option
+  names (tokenizer, field, target_prefix, ignore_failure, overwrite_keys,
+  trim_values, trim_chars; libbeat/processors/dissect/config.go:35-41), its
+  trim_values spellings none/left/right/all|both and the none default
+  (config.go:25-28, 64-75), the %{?key} skip and %{key->} padding modifiers
+  (const.go:31-41, field.go), and the decode_json_fields option names max_depth
+  and add_error_key. The journald field-name map (filebeat/input/journald/pkg/
+  journalfield/default.go:23-74) and the system module field names (system.auth.*,
+  process.name, process.pid, host.hostname, user.name, source.ip, source.address,
+  source.port, event.action, event.outcome) are used as field NAMES only.
+
+- Elastic Common Schema, https://github.com/elastic/ecs @ e9cbdb78010b7d3685bc9f804ca94c5549d4edb8
+  (Apache-2.0; LICENSE.txt). Used: field names and types, for example source.port
+  is `long` (schemas/source.yml:63), and event.original semantics (the raw
+  message is kept verbatim beside the parsed fields).
+
+Not used: no Elasticsearch source, grok pattern file or ingest pipeline text was
+copied (Elasticsearch is multi-licensed by file). The kv semantics were read
+for behaviour only; the implementation here is independent.
