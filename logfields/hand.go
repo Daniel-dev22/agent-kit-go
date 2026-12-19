@@ -4,17 +4,19 @@ import "bytes"
 
 // HandFunc is a hand-written parser for a fixed, security-relevant shape where
 // a tokenizer is not expressive enough or the extra speed matters. Names lists
-// every field it can emit; Compile checks a rule's declared fields against it.
-// A HandFunc must not allocate and must keep every capture a slice of msg.
+// every field it can emit; a rule using it must declare ALL of them (Compile
+// enforces this, so the catalogue is exactly what can be emitted). A HandFunc
+// must not allocate and must keep every capture a slice of msg.
 type HandFunc struct {
 	Names []string
 	Fn    func(msg []byte, out *Fields) Result
 }
 
-// builtinHand is the kit's registry. It is read-only after init.
+// builtinHand is the kit's registry. It is read-only after init and cannot be
+// shadowed through Options.
 var builtinHand = map[string]HandFunc{
 	"sshd": {Names: []string{"event", "method", "user", "ip", "port", "sig"}, Fn: handSSHD},
-	"sudo": {Names: []string{"user", "tty", "pwd", "target", "command"}, Fn: handSudo},
+	"sudo": {Names: []string{"user", "reason", "tty", "pwd", "target", "command"}, Fn: handSudo},
 }
 
 // Delimiters are package-level []byte so no call converts a string (a
@@ -27,10 +29,14 @@ var (
 	dSSH2      = []byte(" ssh2")
 	dFromUser  = []byte("from user ")
 	dColonSp   = []byte(": ")
-	dSudoTTY   = []byte(" : TTY=")
+	dSudoSep   = []byte(" : ")
+	dSudoTTY   = []byte("TTY=")
+	dSudoTTYm  = []byte(" ; TTY=")
 	dSudoPWD   = []byte(" ; PWD=")
 	dSudoUser  = []byte(" ; USER=")
-	dSudoCmd   = []byte(" ; COMMAND=")
+	dSudoCmd   = []byte("COMMAND=")
+	dSemi      = []byte(" ; ")
+	dEq        = []byte{'='}
 	dSpaceByte = byte(' ')
 )
 
@@ -66,12 +72,52 @@ func (c *cur) tok() ([]byte, bool) {
 	return v, true
 }
 
+// validPort reports 1 to 5 ASCII digits.
+func validPort(b []byte) bool {
+	if len(b) == 0 || len(b) > 5 {
+		return false
+	}
+	for _, c := range b {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// validIP is a cheap shape check (not a full parse, which would allocate): an
+// IPv4 dotted quad or an IPv6 literal, optionally with a %zone. It exists so a
+// forged tail is rejected rather than captured under an "ip" field.
+func validIP(b []byte) bool {
+	if len(b) < 2 || len(b) > 64 {
+		return false
+	}
+	sep := false
+	for _, c := range b {
+		switch {
+		case c >= '0' && c <= '9', c >= 'a' && c <= 'f', c >= 'A' && c <= 'F', c == '%', c == '_', c == '-':
+		case c == '.' || c == ':':
+			sep = true
+		default:
+			return false
+		}
+	}
+	return sep
+}
+
 // handSSHD parses OpenSSH auth lines:
 //
 //	Accepted|Failed <method> for [invalid user ]<user> from <ip> port <port> ssh2[: <sig>]
 //	Disconnected from user <user> <ip> port <port>
 //
-// Elastic's grok has no Disconnected pattern; this one adds it.
+// The user name is chosen by the client before authentication and may contain
+// spaces, " from ", " port " and " ssh2", so a left-to-right scan lets an
+// attacker forge ip and port (the classic fail2ban log-injection shape). Every
+// field is therefore anchored on the SERVER-written tail: the last " ssh2", the
+// last " port " before it, the last " from " before that. The tail's ip and
+// port are shape-checked; a line whose tail does not validate is a Miss (the
+// raw message is kept, no field is invented). port and ip values are checked
+// for SHAPE only; a consumer that needs an integer or address must still parse.
 func handSSHD(line []byte, out *Fields) Result {
 	if len(line) == 0 {
 		return Miss
@@ -85,22 +131,35 @@ func handSSHD(line []byte, out *Fields) Result {
 			return Miss
 		}
 		c.lit(dInvalid)
-		user, ok3 := c.until(dFrom)
-		ip, ok4 := c.until(dPort)
-		port, ok5 := c.until(dSSH2)
-		if !(ok3 && ok4 && ok5) {
+		s := bytes.LastIndex(c.b, dSSH2)
+		if s <= 0 {
 			return Miss
 		}
 		var sig []byte
-		if len(c.b) > 0 {
-			if !c.lit(dColonSp) {
+		if tail := c.b[s+len(dSSH2):]; len(tail) > 0 {
+			if !bytes.HasPrefix(tail, dColonSp) {
 				return Miss
 			}
-			sig = c.b
+			sig = tail[len(dColonSp):]
+		}
+		head := c.b[:s]
+		p := bytes.LastIndex(head, dPort)
+		if p <= 0 {
+			return Miss
+		}
+		port := head[p+len(dPort):]
+		head = head[:p]
+		f := bytes.LastIndex(head, dFrom)
+		if f <= 0 {
+			return Miss
+		}
+		ip := head[f+len(dFrom):]
+		if !validPort(port) || !validIP(ip) {
+			return Miss
 		}
 		out.add("event", event)
 		out.add("method", method)
-		out.add("user", user)
+		out.add("user", head[:f])
 		out.add("ip", ip)
 		out.add("port", port)
 		if sig != nil {
@@ -112,31 +171,80 @@ func handSSHD(line []byte, out *Fields) Result {
 		if !ok1 || !c.lit(dFromUser) {
 			return Miss
 		}
-		user, ok2 := c.tok()
-		ip, ok3 := c.until(dPort)
-		if !ok2 || !ok3 || len(c.b) == 0 {
+		p := bytes.LastIndex(c.b, dPort)
+		if p <= 0 {
+			return Miss
+		}
+		port := c.b[p+len(dPort):]
+		head := c.b[:p]
+		sp := bytes.LastIndexByte(head, dSpaceByte)
+		if sp <= 0 {
+			return Miss
+		}
+		ip := head[sp+1:]
+		if !validPort(port) || !validIP(ip) {
 			return Miss
 		}
 		out.add("event", event)
-		out.add("user", user)
+		out.add("user", head[:sp])
 		out.add("ip", ip)
-		out.add("port", c.b)
+		out.add("port", port)
 		return Hit
 	}
 	return Miss
 }
 
-// handSudo parses "<user> : TTY=<t> ; PWD=<d> ; USER=<u> ; COMMAND=<cmd>".
+// handSudo parses sudo's command log:
+//
+//	<user> : [<reason> ; ]TTY=<t> ; PWD=<d> ; USER=<u> ; [GROUP=.. ; TSID=.. ; ENV=.. ; ]COMMAND=<cmd>
+//
+// The reason prefix is what sudo writes for refusals ("3 incorrect password
+// attempts", "user NOT in sudoers"), the security-relevant events; it is
+// emitted as "reason". target is one token: the optional GROUP/TSID/ENV
+// segments are skipped, never folded into it.
+//
+// Inherent ambiguity: PWD and COMMAND are user-controlled text. A working
+// directory literally named "x ; USER=nobody ; COMMAND=y" is indistinguishable
+// from the real separators because sudo does not escape them, and this parser
+// reads left to right, so such a directory would forge target and command. The
+// COMMAND text itself can never forge an earlier field. Treat pwd and command
+// as untrusted text, and take authority decisions from the auth.log source
+// rather than from a field captured here.
 func handSudo(line []byte, out *Fields) Result {
 	c := cur{line}
-	user, ok1 := c.until(dSudoTTY)
-	tty, ok2 := c.until(dSudoPWD)
-	pwd, ok3 := c.until(dSudoUser)
-	target, ok4 := c.until(dSudoCmd)
-	if !(ok1 && ok2 && ok3 && ok4) {
+	user, ok := c.until(dSudoSep)
+	if !ok {
 		return Miss
 	}
+	var reason []byte
+	if !c.lit(dSudoTTY) {
+		if reason, ok = c.until(dSudoTTYm); !ok {
+			return Miss
+		}
+	}
+	tty, ok := c.until(dSudoPWD)
+	if !ok {
+		return Miss
+	}
+	pwd, ok := c.until(dSudoUser)
+	if !ok {
+		return Miss
+	}
+	target, ok := c.until(dSemi)
+	if !ok || bytes.IndexByte(target, dSpaceByte) >= 0 {
+		return Miss
+	}
+	for !c.lit(dSudoCmd) { // skip GROUP=, TSID=, ENV=, CHROOT= segments
+		j := bytes.Index(c.b, dSemi)
+		if j <= 0 || !bytes.Contains(c.b[:j], dEq) {
+			return Miss
+		}
+		c.b = c.b[j+len(dSemi):]
+	}
 	out.add("user", user)
+	if reason != nil {
+		out.add("reason", reason)
+	}
 	out.add("tty", tty)
 	out.add("pwd", pwd)
 	out.add("target", target)

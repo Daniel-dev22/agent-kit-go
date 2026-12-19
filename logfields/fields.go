@@ -8,26 +8,44 @@
 // is valid only until the next Reset and only while the input line is
 // unmodified. The raw line is never changed: parsed fields live BESIDE it.
 //
-// The package is stdlib only. Field names follow the Elastic Beats and ECS
-// naming where they exist; see the NOTICE file next to this package.
+// A Fields must be long-lived and reused (one per goroutine): Rule.Apply
+// reaches a parser through an indirect call, so a Fields declared per line
+// escapes to the heap (about 700 bytes each time).
+//
+// Declared field types (int, ip, enum) are a promise about the catalogue, not
+// something this package checks or converts: values are raw bytes, and a
+// consumer that needs an integer or an address must parse them and handle
+// failure. Treat every value as untrusted text taken from a log line.
+//
+// The package is stdlib only. Field names and parser options follow the
+// Elastic Beats and ECS naming where they exist; see the NOTICE file next to
+// this package.
 package logfields
 
 // MaxFields caps the fields captured per line. A line that would capture more
-// sets Fields.Over and drops the surplus; it is never an error.
+// sets Fields.Over and drops the surplus; it is never an error. A key that
+// appears more than once in a line keeps its FIRST value.
 const MaxFields = 16
+
+// maxScratch bounds the unescape scratch kept across lines; a rare huge line
+// does not pin its memory for the life of the Fields.
+const maxScratch = 64 << 10
 
 // Result is the outcome of applying a rule to one message.
 type Result uint8
 
 const (
 	// Miss: the message is not in the format the rule recognises (for example
-	// a non-JSON body under a JSON rule). Nothing was captured. Not an error.
+	// a non-JSON body under a JSON rule, or a kv body with no wanted key).
+	// Not an error; Fields is as it was on entry.
 	Miss Result = iota
-	// Hit: the message matched; Fields holds the captures.
+	// Hit: the message matched. json: a well-formed object (Fields may be
+	// empty). kv: at least one wanted key captured. dissect: a tokenizer
+	// matched (a chained kv stage may capture nothing). hand: the shape matched.
 	Hit
 	// Fail: the message looked like the format but is malformed (truncated
-	// JSON, unbalanced quote). The caller keeps the raw message and sets its
-	// parse-error marker; Fields holds nothing.
+	// JSON, unbalanced bracket). The caller keeps the raw message and sets its
+	// parse-error marker; Fields is as it was on entry.
 	Fail
 )
 
@@ -42,7 +60,7 @@ type Field struct {
 type Fields struct {
 	N     int
 	F     [MaxFields]Field
-	Over  bool // more than MaxFields matched; the surplus was dropped
+	Over  bool // more than MaxFields distinct keys matched; the surplus was dropped
 	Trunc bool // a kv tail was cut mid-value; earlier captures are kept
 	buf   []byte
 }
@@ -53,6 +71,9 @@ func (f *Fields) Reset() {
 	f.N = 0
 	f.Over = false
 	f.Trunc = false
+	if cap(f.buf) > maxScratch {
+		f.buf = nil
+	}
 	f.buf = f.buf[:0]
 }
 
@@ -66,7 +87,16 @@ func (f *Fields) Get(name string) ([]byte, bool) {
 	return nil, false
 }
 
+// add captures v under name. The first value for a name wins: a log line can
+// repeat a key (slog with a duplicated attribute, or an attacker repeating one
+// to push later keys past MaxFields), and neither may change which value a
+// reader sees or crowd out other keys.
 func (f *Fields) add(name string, v []byte) {
+	for i := 0; i < f.N; i++ {
+		if f.F[i].Name == name {
+			return
+		}
+	}
 	if f.N == MaxFields {
 		f.Over = true
 		return
@@ -74,6 +104,17 @@ func (f *Fields) add(name string, v []byte) {
 	f.F[f.N] = Field{Name: name, Val: v}
 	f.N++
 }
+
+// mark and restore roll f back to its state on entry to a parser, so a Miss or
+// Fail leaves nothing behind (N, Over and Trunc).
+type mark struct {
+	n           int
+	over, trunc bool
+}
+
+func (f *Fields) mark() mark { return mark{f.N, f.Over, f.Trunc} }
+
+func (f *Fields) restore(m mark) { f.N, f.Over, f.Trunc = m.n, m.over, m.trunc }
 
 // Map renders the captures as strings; for tests and diagnostics only.
 func (f *Fields) Map() map[string]string {

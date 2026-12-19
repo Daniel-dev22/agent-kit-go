@@ -138,12 +138,12 @@ func testSpecs() []Spec {
 		{Program: "etcd-mesh", Kind: "json", Keys: jsonKeys()},
 		{Program: "k3s", Kind: "dissect", Then: "kv",
 			Patterns: []string{`%{level#1}%{mmdd} %{clock->} %{pid} %{?src}] %{rest}`},
-			Out:      []Out{{"level", "enum"}, {"mmdd", "text"}, {"clock", "text"}, {"pid", "int"}, {"rest", "text"}},
+			Out:      []Out{{"level", "enum"}, {"mmdd", "text"}, {"clock", "text"}, {"pid", "int"}},
 			Keys:     []Key{{From: "logger"}, {From: "method"}, {From: "path"}, {From: "elapsed"}, {From: "stack"}},
 		},
 		{Program: "python3", Kind: "dissect", Then: "kv",
 			Patterns: []string{`%{module} Invoked with %{rest}`},
-			Out:      []Out{{"module", "text"}, {"rest", "text"}},
+			Out:      []Out{{"module", "text"}},
 			Keys:     []Key{{From: "kind"}, {From: "namespace"}, {From: "name"}, {From: "label_selectors"}, {From: "api_version"}},
 		},
 		{Program: "kernel", Kind: "kv", Keys: []Key{
@@ -157,7 +157,7 @@ func testSpecs() []Spec {
 			{"event", "enum"}, {"method", "enum"}, {"user", "text"}, {"ip", "ip"}, {"port", "int"}, {"sig", "text"},
 		}},
 		{Program: "sudo", Kind: "hand", Hand: "sudo", Out: []Out{
-			{"user", "text"}, {"tty", "text"}, {"pwd", "text"}, {"target", "text"}, {"command", "text"},
+			{"user", "text"}, {"reason", "text"}, {"tty", "text"}, {"pwd", "text"}, {"target", "text"}, {"command", "text"},
 		}},
 		{Program: "avahi-daemon", Kind: "raw"},
 	}

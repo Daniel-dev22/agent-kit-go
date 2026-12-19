@@ -36,9 +36,11 @@ func ParseTrimMode(s string) (TrimMode, error) {
 
 // dissect is one compiled tokenizer. Syntax is a subset of the Beats dissect
 // processor: literal text, %{key}, %{?key} (capture and discard) and %{key->}
-// (after the delimiter, also skip any repeats of it). Append, indirect,
-// pointer, ordinal, fixed-length and typed keys are rejected at compile time
-// rather than silently mis-parsed.
+// (after the delimiter, also skip any repeats of it) and %{key#N} (exactly N
+// bytes, which lets adjacent keys sit without a delimiter, as in klog's
+// "E1219"). Modifiers combine in the order key#N->. Append, indirect, pointer,
+// ordinal and typed keys are rejected at compile time rather than silently
+// mis-parsed.
 type dissect struct {
 	prefix []byte
 	keys   []dkey
@@ -84,8 +86,13 @@ func compileDissect(pattern string, trim TrimMode, chars string) (*dissect, erro
 			k.width = w
 			raw = raw[:h]
 		}
-		if raw == "" || strings.ContainsAny(raw, "+&*/|") {
+		if raw == "" || strings.ContainsAny(raw, "+&*/|>") || strings.Contains(raw, "->") {
 			return nil, fmt.Errorf("logfields: dissect pattern %q: unsupported key %q", pattern, rest[2:end])
+		}
+		for _, prev := range d.keys {
+			if prev.name == raw {
+				return nil, fmt.Errorf("logfields: dissect pattern %q: key %q appears twice", pattern, raw)
+			}
 		}
 		k.name = raw
 		d.keys = append(d.keys, k)
@@ -125,7 +132,7 @@ func (d *dissect) match(line []byte, chain bool, out *Fields) ([]byte, bool) {
 	if !bytes.HasPrefix(line, d.prefix) {
 		return nil, false
 	}
-	n0 := out.N
+	m := out.mark()
 	pos := len(d.prefix)
 	last := len(d.keys) - 1
 	var rest []byte
@@ -135,13 +142,13 @@ func (d *dissect) match(line []byte, chain bool, out *Fields) ([]byte, bool) {
 		var v []byte
 		if i < last && k.width > 0 {
 			if len(line)-pos < k.width {
-				out.N = n0
+				out.restore(m)
 				return nil, false
 			}
 			v = line[pos : pos+k.width]
 			pos += k.width
 			if !bytes.HasPrefix(line[pos:], dl) {
-				out.N = n0
+				out.restore(m)
 				return nil, false
 			}
 			pos += len(dl)
@@ -153,7 +160,7 @@ func (d *dissect) match(line []byte, chain bool, out *Fields) ([]byte, bool) {
 		} else if i < last {
 			j := bytes.Index(line[pos:], dl)
 			if j < 0 {
-				out.N = n0
+				out.restore(m)
 				return nil, false
 			}
 			v = line[pos : pos+j]
@@ -167,7 +174,7 @@ func (d *dissect) match(line []byte, chain bool, out *Fields) ([]byte, bool) {
 			v = line[pos:]
 			if len(dl) > 0 {
 				if !bytes.HasSuffix(v, dl) {
-					out.N = n0
+					out.restore(m)
 					return nil, false
 				}
 				v = v[:len(v)-len(dl)]

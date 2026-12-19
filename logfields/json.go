@@ -24,8 +24,8 @@ func parseJSON(line []byte, ks *keySet, maxDepth int, out *Fields) Result {
 	if i >= len(line) || line[i] != '{' {
 		return Miss
 	}
-	n0 := out.N
-	fail := func() Result { out.N = n0; return Fail }
+	m := out.mark()
+	fail := func() Result { out.restore(m); return Fail }
 	i = skipWS(line, i+1)
 	if i < len(line) && line[i] == '}' {
 		if skipWS(line, i+1) == len(line) {

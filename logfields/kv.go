@@ -20,7 +20,7 @@ import "bytes"
 // Hit when at least one wanted key was captured, else Miss; kv never returns
 // Fail, because free text is a normal body and not a parse error.
 func parseKV(msg []byte, ks *keySet, maxDepth int, out *Fields) Result {
-	n0 := out.N
+	m := out.mark()
 	i := 0
 	for i < len(msg) {
 		for i < len(msg) && msg[i] == ' ' {
@@ -31,9 +31,11 @@ func parseKV(msg []byte, ks *keySet, maxDepth int, out *Fields) Result {
 		}
 		if msg[i] == '"' { // klog-style leading message, or a quoted free token
 			e, _, ok := scanString(msg, i+1)
-			if !ok {
-				out.Trunc = true
-				break
+			if !ok { // a stray quote opening free text: skip the token, not the line
+				for i < len(msg) && msg[i] != ' ' {
+					i++
+				}
+				continue
 			}
 			if e+1 < len(msg) && msg[e+1] == '=' { // a quoted KEY is not supported; skip it
 				i = e + 2
@@ -100,9 +102,10 @@ func parseKV(msg []byte, ks *keySet, maxDepth int, out *Fields) Result {
 			i = j
 		}
 	}
-	if out.N > n0 {
+	if out.N > m.n {
 		return Hit
 	}
+	out.restore(m)
 	return Miss
 }
 
@@ -136,6 +139,11 @@ func skipBracket(b []byte, i, maxDepth int) (int, bool) {
 	for k := i; k < len(b); k++ {
 		switch b[k] {
 		case '"', '\'':
+			// A quote opens a string only after a delimiter: an apostrophe
+			// inside a word (o'brien) must not swallow the rest of the line.
+			if b[k] == '\'' && !(k > 0 && (b[k-1] == '[' || b[k-1] == '{' || b[k-1] == ',' || b[k-1] == ':' || b[k-1] == ' ')) {
+				continue
+			}
 			q := b[k]
 			k++
 			for k < len(b) && b[k] != q {

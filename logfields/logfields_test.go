@@ -150,7 +150,7 @@ func TestJSONDepthBoundFails(t *testing.T) {
 	}
 }
 
-func TestOverflowDropsSurplusAndFlags(t *testing.T) {
+func TestCompileRejectsMoreThanMaxFields(t *testing.T) {
 	var keys []Key
 	var b strings.Builder
 	b.WriteString("{")

@@ -1,26 +1,26 @@
 logfields NOTICE
 
-This package is original code under the module's license. It adopts NAMES and
-OPTION SPELLINGS (not code) from the following Apache-2.0 projects, read at the
-pinned commits below:
+This package is original code under the module's license. It adopts a few NAMES
+and OPTION SPELLINGS (no source code) from the projects below, read at the
+pinned commits shown. Each item cites the file it was read from.
 
 - Elastic Beats, https://github.com/elastic/beats @ 7bf1953c3a58f8c0adf31678186285f98c7f2070
-  (Apache-2.0 outside x-pack; LICENSE.txt). Used: the dissect processor's option
-  names (tokenizer, field, target_prefix, ignore_failure, overwrite_keys,
-  trim_values, trim_chars; libbeat/processors/dissect/config.go:35-41), its
-  trim_values spellings none/left/right/all|both and the none default
-  (config.go:25-28, 64-75), the %{?key} skip and %{key->} padding modifiers
-  (const.go:31-41, field.go), and the decode_json_fields option names max_depth
-  and add_error_key. The journald field-name map (filebeat/input/journald/pkg/
-  journalfield/default.go:23-74) and the system module field names (system.auth.*,
-  process.name, process.pid, host.hostname, user.name, source.ip, source.address,
-  source.port, event.action, event.outcome) are used as field NAMES only.
+  (libbeat is outside x-pack; the repository LICENSE.txt begins "Source code in
+  this repository is variously licensed under the Apache License"). Used:
+  - the dissect processor option names tokenizer, field, target_prefix,
+    ignore_failure, overwrite_keys, trim_values, trim_chars
+    (libbeat/processors/dissect/config.go:35-41);
+  - the trim_values spellings none, left, right, all and both, and the zero
+    value none (config.go:25-28, 64-75);
+  - the dissect key modifiers %{?key} (skip), %{key->} (padding) and %{key#N}
+    (fixed width) (libbeat/processors/dissect/const.go:31-41 and field.go).
+  The tokenizer in this package is an independent implementation.
 
 - Elastic Common Schema, https://github.com/elastic/ecs @ e9cbdb78010b7d3685bc9f804ca94c5549d4edb8
-  (Apache-2.0; LICENSE.txt). Used: field names and types, for example source.port
-  is `long` (schemas/source.yml:63), and event.original semantics (the raw
-  message is kept verbatim beside the parsed fields).
+  (Apache-2.0; LICENSE.txt). Used: the type of source.port, `long`
+  (schemas/source.yml:63), as the reason a port field is declared `int`.
 
-Not used: no Elasticsearch source, grok pattern file or ingest pipeline text was
-copied (Elasticsearch is multi-licensed by file). The kv semantics were read
-for behaviour only; the implementation here is independent.
+Not used: no Elasticsearch source, grok pattern file, ingest pipeline or
+KeyValueProcessor code was read into or copied into this package (Elasticsearch
+is multi-licensed by file). The kv and JSON scanners, the sshd and sudo parsers
+and the rule compiler are written from the log formats themselves.
