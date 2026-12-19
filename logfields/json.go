@@ -51,9 +51,9 @@ func parseJSON(line []byte, ks *keySet, maxDepth int, out *Fields) Result {
 		if i >= len(line) {
 			return fail()
 		}
-		name, want := "", false
+		name, idx, want := "", uint8(0), false
 		if !kesc { // an escaped key never matches an allowlisted name
-			name, want = ks.lookup(line[kstart:kend])
+			name, idx, want = ks.lookup(line[kstart:kend])
 		}
 		switch line[i] {
 		case '"':
@@ -69,7 +69,7 @@ func parseJSON(line []byte, ks *keySet, maxDepth int, out *Fields) Result {
 						return fail()
 					}
 				}
-				out.add(name, v)
+				out.addKey(idx, name, v)
 			}
 			i = ve + 1
 		case '{', '[':
@@ -84,7 +84,7 @@ func parseJSON(line []byte, ks *keySet, maxDepth int, out *Fields) Result {
 				return fail()
 			}
 			if want {
-				out.add(name, line[i:j])
+				out.addKey(idx, name, line[i:j])
 			}
 			i = j
 		}

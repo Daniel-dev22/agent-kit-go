@@ -54,10 +54,10 @@ func parseKV(msg []byte, ks *keySet, maxDepth int, out *Fields) Result {
 		}
 		key := msg[ks0:i]
 		i++ // past '='
-		name, want := ks.lookup(key)
+		name, idx, want := ks.lookup(key)
 		if i >= len(msg) { // "k=" at end of line: empty value
 			if want {
-				out.add(name, msg[i:i])
+				out.addKey(idx, name, msg[i:i])
 			}
 			break
 		}
@@ -77,7 +77,7 @@ func parseKV(msg []byte, ks *keySet, maxDepth int, out *Fields) Result {
 						v = msg[i+1 : e] // unknown escape: keep it verbatim
 					}
 				}
-				out.add(name, v)
+				out.addKey(idx, name, v)
 			}
 			i = e + 1
 		case '[', '{':
@@ -88,7 +88,7 @@ func parseKV(msg []byte, ks *keySet, maxDepth int, out *Fields) Result {
 				continue
 			}
 			if want {
-				out.add(name, msg[i:j])
+				out.addKey(idx, name, msg[i:j])
 			}
 			i = j
 		default:
@@ -97,7 +97,7 @@ func parseKV(msg []byte, ks *keySet, maxDepth int, out *Fields) Result {
 				j++
 			}
 			if want {
-				out.add(name, msg[i:j])
+				out.addKey(idx, name, msg[i:j])
 			}
 			i = j
 		}

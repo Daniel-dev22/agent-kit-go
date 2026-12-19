@@ -43,17 +43,18 @@ func newKeySet(pairs [][2]string) keySet {
 	return s
 }
 
-// lookup returns the emitted name for key.
-func (s *keySet) lookup(key []byte) (string, bool) {
+// lookup returns the emitted name for key and the key's index (a bit position
+// for Fields.addKey; a rule has at most MaxFields keys, enforced at Compile).
+func (s *keySet) lookup(key []byte) (string, uint8, bool) {
 	if len(key) == 0 {
-		return "", false
+		return "", 0, false
 	}
 	sp := s.span[key[0]]
 	for i := sp.lo; i < sp.hi; i++ {
 		k := &s.keys[i]
 		if len(k.raw) == len(key) && bytes.Equal(k.raw, key) {
-			return k.name, true
+			return k.name, i, true
 		}
 	}
-	return "", false
+	return "", 0, false
 }

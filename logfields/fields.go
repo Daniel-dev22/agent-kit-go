@@ -62,6 +62,7 @@ type Fields struct {
 	F     [MaxFields]Field
 	Over  bool // more than MaxFields distinct keys matched; the surplus was dropped
 	Trunc bool // a kv tail was cut mid-value; earlier captures are kept
+	seen  uint32
 	buf   []byte
 }
 
@@ -71,6 +72,7 @@ func (f *Fields) Reset() {
 	f.N = 0
 	f.Over = false
 	f.Trunc = false
+	f.seen = 0
 	if cap(f.buf) > maxScratch {
 		f.buf = nil
 	}
@@ -92,11 +94,6 @@ func (f *Fields) Get(name string) ([]byte, bool) {
 // to push later keys past MaxFields), and neither may change which value a
 // reader sees or crowd out other keys.
 func (f *Fields) add(name string, v []byte) {
-	for i := 0; i < f.N; i++ {
-		if f.F[i].Name == name {
-			return
-		}
-	}
 	if f.N == MaxFields {
 		f.Over = true
 		return
@@ -105,16 +102,31 @@ func (f *Fields) add(name string, v []byte) {
 	f.N++
 }
 
+// addKey is add for a key-set lookup (json, kv): i is the key's index in the
+// rule's key set (at most MaxFields, so one bit each). The first value wins by
+// one bit test instead of a scan of every captured name; names that come from
+// dissect or hand parsers are unique by construction (Compile enforces it), so
+// they use add.
+func (f *Fields) addKey(i uint8, name string, v []byte) {
+	bit := uint32(1) << i
+	if f.seen&bit != 0 {
+		return
+	}
+	f.seen |= bit
+	f.add(name, v)
+}
+
 // mark and restore roll f back to its state on entry to a parser, so a Miss or
-// Fail leaves nothing behind (N, Over and Trunc).
+// Fail leaves nothing behind (N, Over, Trunc and the seen bits).
 type mark struct {
 	n           int
 	over, trunc bool
+	seen        uint32
 }
 
-func (f *Fields) mark() mark { return mark{f.N, f.Over, f.Trunc} }
+func (f *Fields) mark() mark { return mark{f.N, f.Over, f.Trunc, f.seen} }
 
-func (f *Fields) restore(m mark) { f.N, f.Over, f.Trunc = m.n, m.over, m.trunc }
+func (f *Fields) restore(m mark) { f.N, f.Over, f.Trunc, f.seen = m.n, m.over, m.trunc, m.seen }
 
 // Map renders the captures as strings; for tests and diagnostics only.
 func (f *Fields) Map() map[string]string {
