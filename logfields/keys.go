@@ -1,14 +1,21 @@
 package logfields
 
-import "bytes"
+import (
+	"bytes"
+	"sort"
+)
 
-// keySet maps source keys to the field names a rule emits. A first-byte bitmap
-// rejects most unwanted keys with one load and one test before any comparison,
-// which is the common case: a JSON line carries many keys, a rule wants few.
+// keySet maps source keys to the field names a rule emits. Keys are bucketed by
+// first byte: lookup reads one table entry and compares only the (usually one
+// or two) wanted keys that share that byte, instead of scanning every wanted
+// key. A JSON line carries many keys and a rule wants few, so most lookups end
+// at the empty-bucket test.
 type keySet struct {
-	first [4]uint64 // bit b set when some wanted key starts with byte b
-	keys  []keyEntry
+	span [256]keySpan // [lo,hi) range in keys for each first byte
+	keys []keyEntry   // sorted by first byte
 }
+
+type keySpan struct{ lo, hi uint8 }
 
 type keyEntry struct {
 	raw  []byte // source key as it appears in the line
@@ -17,23 +24,32 @@ type keyEntry struct {
 
 func newKeySet(pairs [][2]string) keySet {
 	var s keySet
-	s.keys = make([]keyEntry, len(pairs))
-	for i, p := range pairs {
-		s.keys[i] = keyEntry{raw: []byte(p[0]), name: p[1]}
+	s.keys = make([]keyEntry, 0, len(pairs))
+	for _, p := range pairs {
 		if len(p[0]) > 0 {
-			b := p[0][0]
-			s.first[b>>6] |= 1 << (b & 63)
+			s.keys = append(s.keys, keyEntry{raw: []byte(p[0]), name: p[1]})
 		}
+	}
+	sort.SliceStable(s.keys, func(i, j int) bool { return s.keys[i].raw[0] < s.keys[j].raw[0] })
+	for i := 0; i < len(s.keys); {
+		b := s.keys[i].raw[0]
+		j := i
+		for j < len(s.keys) && s.keys[j].raw[0] == b {
+			j++
+		}
+		s.span[b] = keySpan{uint8(i), uint8(j)}
+		i = j
 	}
 	return s
 }
 
 // lookup returns the emitted name for key.
 func (s *keySet) lookup(key []byte) (string, bool) {
-	if len(key) == 0 || s.first[key[0]>>6]&(1<<(key[0]&63)) == 0 {
+	if len(key) == 0 {
 		return "", false
 	}
-	for i := range s.keys {
+	sp := s.span[key[0]]
+	for i := sp.lo; i < sp.hi; i++ {
 		k := &s.keys[i]
 		if len(k.raw) == len(key) && bytes.Equal(k.raw, key) {
 			return k.name, true

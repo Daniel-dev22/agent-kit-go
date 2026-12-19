@@ -188,6 +188,20 @@ func (d *dissect) match(line []byte, chain bool, out *Fields) ([]byte, bool) {
 }
 
 func (d *dissect) trimValue(v []byte) []byte {
+	if len(d.chars) == 1 { // the common cutset (" " or "."): no set construction
+		c := d.chars[0]
+		if d.trim == TrimLeft || d.trim == TrimAll {
+			for len(v) > 0 && v[0] == c {
+				v = v[1:]
+			}
+		}
+		if d.trim == TrimRight || d.trim == TrimAll {
+			for len(v) > 0 && v[len(v)-1] == c {
+				v = v[:len(v)-1]
+			}
+		}
+		return v
+	}
 	if d.trim == TrimLeft || d.trim == TrimAll {
 		v = bytes.TrimLeft(v, d.chars)
 	}
