@@ -19,9 +19,9 @@ func TestSSHDInjectionAnchorsOnServerTail(t *testing.T) {
 	cases := []struct {
 		name, body, user, ip, port string
 	}{
-		{"user embeds a full tail",
-			"Failed password for invalid user a from 10.9.9.9 port 1 ssh2: z from 203.0.113.5 port 5555 ssh2",
-			"a from 10.9.9.9 port 1 ssh2: z", "203.0.113.5", "5555"},
+		{"empty user after invalid user (scanner)",
+			"Failed none for invalid user  from 1.2.3.4 port 22 ssh2",
+			"", "1.2.3.4", "22"},
 		{"user embeds from and port only",
 			"Failed password for invalid user evil from 6.6.6.6 port 22 from 10.0.0.1 port 5555 ssh2",
 			"evil from 6.6.6.6 port 22", "10.0.0.1", "5555"},
@@ -47,6 +47,11 @@ func TestSSHDInjectionAnchorsOnServerTail(t *testing.T) {
 		"Failed password for x from 1.2.3.4 port 22 ssh2 trailing",
 		"Disconnected from user x 1.2.3.4 port 22 [preauth]",
 		"Failed password for x ssh2",
+		// Round 2 H1: two validating tails are ambiguous, whichever side the
+		// attacker text is on. The first is a user embedding a full tail; the
+		// second is a certificate key id (client-chosen) after the real tail.
+		"Failed password for invalid user a from 10.9.9.9 port 1 ssh2: z from 203.0.113.5 port 5555 ssh2",
+		"Failed publickey for root from 203.0.113.5 port 5555 ssh2: ED25519-CERT SHA256:abc ID x from 6.6.6.6 port 22 ssh2: (serial 1) CA ED25519 SHA256:def",
 	} {
 		if _, res, f := fieldsOf(t, "sshd", body); res != Miss || f.N != 0 {
 			t.Errorf("%q: res=%v n=%d, want Miss with nothing captured", body, res, f.N)

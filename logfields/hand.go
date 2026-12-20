@@ -105,6 +105,61 @@ func validIP(b []byte) bool {
 	return sep
 }
 
+// sshdAuthTail finds the server-written tail of "<user> from <ip> port <port>
+// ssh2[: <sig>]". Text on BOTH sides of the tail is client-controlled (the user
+// name before it, and for a certificate key the signature's key id after it), so
+// neither first-match nor last-match is sound. Every " from <ip> port <port>
+// ssh2" candidate that ends the line or is followed by ": " is enumerated; the
+// line is a hit only when exactly one validates, otherwise it is ambiguous and a
+// Miss (the raw message is kept). allowEmpty admits an empty user after
+// "invalid user " (scanners send one). Allocation free: a candidate costs one
+// IndexByte-style scan, and the common line has exactly one " from ".
+func sshdAuthTail(b []byte, allowEmpty bool) (user, ip, port, sig []byte, ok bool) {
+	for off := 0; ; {
+		i := bytes.Index(b[off:], dFrom)
+		if i < 0 {
+			return user, ip, port, sig, ok
+		}
+		f := off + i
+		off = f + 1
+		if f == 0 && !allowEmpty {
+			continue
+		}
+		rest := b[f+len(dFrom):]
+		j := bytes.IndexByte(rest, dSpaceByte)
+		if j <= 0 || !validIP(rest[:j]) {
+			continue
+		}
+		cip := rest[:j]
+		rest = rest[j:]
+		if !bytes.HasPrefix(rest, dPort) {
+			continue
+		}
+		rest = rest[len(dPort):]
+		j = bytes.IndexByte(rest, dSpaceByte)
+		if j <= 0 || !validPort(rest[:j]) {
+			continue
+		}
+		cport := rest[:j]
+		rest = rest[j:]
+		if !bytes.HasPrefix(rest, dSSH2) {
+			continue
+		}
+		rest = rest[len(dSSH2):]
+		var csig []byte
+		if len(rest) > 0 {
+			if !bytes.HasPrefix(rest, dColonSp) {
+				continue
+			}
+			csig = rest[len(dColonSp):]
+		}
+		if ok {
+			return nil, nil, nil, nil, false // two valid tails: ambiguous
+		}
+		user, ip, port, sig, ok = b[:f], cip, cport, csig, true
+	}
+}
+
 // handSSHD parses OpenSSH auth lines:
 //
 //	Accepted|Failed <method> for [invalid user ]<user> from <ip> port <port> ssh2[: <sig>]
@@ -112,11 +167,10 @@ func validIP(b []byte) bool {
 //
 // The user name is chosen by the client before authentication and may contain
 // spaces, " from ", " port " and " ssh2", so a left-to-right scan lets an
-// attacker forge ip and port (the classic fail2ban log-injection shape). Every
-// field is therefore anchored on the SERVER-written tail: the last " ssh2", the
-// last " port " before it, the last " from " before that. The tail's ip and
-// port are shape-checked; a line whose tail does not validate is a Miss (the
-// raw message is kept, no field is invented). port and ip values are checked
+// attacker forge ip and port (the classic fail2ban log-injection shape). Text
+// after the tail is client-chosen too (a certificate key id), so see
+// sshdAuthTail: exactly one shape-valid tail is a Hit, zero or several are a
+// Miss (the raw message is kept, no field is invented). port and ip values are checked
 // for SHAPE only; a consumer that needs an integer or address must still parse.
 func handSSHD(line []byte, out *Fields) Result {
 	if len(line) == 0 {
@@ -130,36 +184,16 @@ func handSSHD(line []byte, out *Fields) Result {
 		if !ok1 || !ok2 || !c.lit(dFor) {
 			return Miss
 		}
-		c.lit(dInvalid)
-		s := bytes.LastIndex(c.b, dSSH2)
-		if s <= 0 {
-			return Miss
-		}
-		var sig []byte
-		if tail := c.b[s+len(dSSH2):]; len(tail) > 0 {
-			if !bytes.HasPrefix(tail, dColonSp) {
-				return Miss
-			}
-			sig = tail[len(dColonSp):]
-		}
-		head := c.b[:s]
-		p := bytes.LastIndex(head, dPort)
-		if p <= 0 {
-			return Miss
-		}
-		port := head[p+len(dPort):]
-		head = head[:p]
-		f := bytes.LastIndex(head, dFrom)
-		if f <= 0 {
-			return Miss
-		}
-		ip := head[f+len(dFrom):]
-		if !validPort(port) || !validIP(ip) {
+		invalid := c.lit(dInvalid)
+		user, ip, port, sig, ok := sshdAuthTail(c.b, invalid)
+		if !ok {
 			return Miss
 		}
 		out.add("event", event)
 		out.add("method", method)
-		out.add("user", head[:f])
+		if len(user) > 0 {
+			out.add("user", user)
+		}
 		out.add("ip", ip)
 		out.add("port", port)
 		if sig != nil {
