@@ -22,6 +22,19 @@ func TestSSHDInjectionAnchorsOnServerTail(t *testing.T) {
 		{"empty user after invalid user (scanner)",
 			"Failed none for invalid user  from 1.2.3.4 port 22 ssh2",
 			"", "1.2.3.4", "22"},
+		// Round 3 H: a real link-local peer carries its zone name; the injected
+		// tail must not become the only valid candidate. password ends at ssh2.
+		{"ipv6 zone, injected tail in user",
+			"Failed password for invalid user a from 203.0.113.5 port 1 ssh2: z from fe80::1%eth0 port 5555 ssh2",
+			"a from 203.0.113.5 port 1 ssh2: z", "fe80::1%eth0", "5555"},
+		{"ipv6 zone plain",
+			"Accepted password for bob from fe80::1%enp3s0 port 22 ssh2",
+			"bob", "fe80::1%enp3s0", "22"},
+		// Round 3 MED: a user embedding a fake sig-bearing tail must not force a
+		// Miss for a method that never writes ": <sig>".
+		{"password user embeds a full tail",
+			"Failed password for invalid user a from 10.9.9.9 port 1 ssh2: z from 203.0.113.5 port 5555 ssh2",
+			"a from 10.9.9.9 port 1 ssh2: z", "203.0.113.5", "5555"},
 		{"user embeds from and port only",
 			"Failed password for invalid user evil from 6.6.6.6 port 22 from 10.0.0.1 port 5555 ssh2",
 			"evil from 6.6.6.6 port 22", "10.0.0.1", "5555"},
@@ -50,7 +63,10 @@ func TestSSHDInjectionAnchorsOnServerTail(t *testing.T) {
 		// Round 2 H1: two validating tails are ambiguous, whichever side the
 		// attacker text is on. The first is a user embedding a full tail; the
 		// second is a certificate key id (client-chosen) after the real tail.
-		"Failed password for invalid user a from 10.9.9.9 port 1 ssh2: z from 203.0.113.5 port 5555 ssh2",
+		"Failed publickey for invalid user a from 10.9.9.9 port 1 ssh2: z from 203.0.113.5 port 5555 ssh2",
+		"Failed publickey for root from 1.2.3.4 port 22 ssh2: ",
+		"Failed password for x from fe80::1%e!h0 port 22 ssh2",
+		"Failed password for x from 1.2.3.4 port 22 ssh2: sig",
 		"Failed publickey for root from 203.0.113.5 port 5555 ssh2: ED25519-CERT SHA256:abc ID x from 6.6.6.6 port 22 ssh2: (serial 1) CA ED25519 SHA256:def",
 	} {
 		if _, res, f := fieldsOf(t, "sshd", body); res != Miss || f.N != 0 {

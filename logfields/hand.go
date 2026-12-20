@@ -92,10 +92,24 @@ func validIP(b []byte) bool {
 	if len(b) < 2 || len(b) > 64 {
 		return false
 	}
+	addr, zone := b, []byte(nil)
+	if z := bytes.IndexByte(b, '%'); z >= 0 {
+		addr, zone = b[:z], b[z+1:]
+		if len(addr) < 2 || len(zone) == 0 {
+			return false
+		}
+		// sshd logs a link-local peer with its scope name (getnameinfo
+		// NI_NUMERICHOST), e.g. fe80::1%eth0: the zone is an interface name.
+		for _, c := range zone {
+			if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '.' || c == '_' || c == '-') {
+				return false
+			}
+		}
+	}
 	sep := false
-	for _, c := range b {
+	for _, c := range addr {
 		switch {
-		case c >= '0' && c <= '9', c >= 'a' && c <= 'f', c >= 'A' && c <= 'F', c == '%', c == '_', c == '-':
+		case c >= '0' && c <= '9', c >= 'a' && c <= 'f', c >= 'A' && c <= 'F':
 		case c == '.' || c == ':':
 			sep = true
 		default:
@@ -114,7 +128,13 @@ func validIP(b []byte) bool {
 // Miss (the raw message is kept). allowEmpty admits an empty user after
 // "invalid user " (scanners send one). Allocation free: a candidate costs one
 // IndexByte-style scan, and the common line has exactly one " from ".
-func sshdAuthTail(b []byte, allowEmpty bool) (user, ip, port, sig []byte, ok bool) {
+//
+// allowSig is true only for the methods whose server tail can carry ": <sig>"
+// (publickey, hostbased). For every other method (password, keyboard-interactive,
+// none, gssapi) sshd ends the line at "ssh2", so a candidate followed by more text
+// is client text and is skipped: the tail is then unique by construction, and a
+// client cannot force a Miss by embedding a fake tail in its user name.
+func sshdAuthTail(b []byte, allowEmpty, allowSig bool) (user, ip, port, sig []byte, ok bool) {
 	for off := 0; ; {
 		i := bytes.Index(b[off:], dFrom)
 		if i < 0 {
@@ -148,7 +168,7 @@ func sshdAuthTail(b []byte, allowEmpty bool) (user, ip, port, sig []byte, ok boo
 		rest = rest[len(dSSH2):]
 		var csig []byte
 		if len(rest) > 0 {
-			if !bytes.HasPrefix(rest, dColonSp) {
+			if !allowSig || !bytes.HasPrefix(rest, dColonSp) || len(rest) == len(dColonSp) {
 				continue
 			}
 			csig = rest[len(dColonSp):]
@@ -185,7 +205,8 @@ func handSSHD(line []byte, out *Fields) Result {
 			return Miss
 		}
 		invalid := c.lit(dInvalid)
-		user, ip, port, sig, ok := sshdAuthTail(c.b, invalid)
+		allowSig := string(method) == "publickey" || string(method) == "hostbased"
+		user, ip, port, sig, ok := sshdAuthTail(c.b, invalid, allowSig)
 		if !ok {
 			return Miss
 		}
