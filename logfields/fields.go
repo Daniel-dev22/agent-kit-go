@@ -12,10 +12,10 @@
 // reaches a parser through an indirect call, so a Fields declared per line
 // escapes to the heap (about 700 bytes each time).
 //
-// Declared field types (int, ip, enum) are a promise about the catalogue, not
-// something this package checks or converts: values are raw bytes, and a
-// consumer that needs an integer or an address must parse them and handle
-// failure. Treat every value as untrusted text taken from a log line.
+// Declared field types (int, float, bool, ip, enum) are a promise about the
+// catalogue, not something this package checks or converts: values are raw
+// bytes, and a consumer that needs an integer, a float, a boolean or an
+// address must parse them and handle failure. Treat every value as untrusted text taken from a log line.
 //
 // The package is stdlib only. Field names and parser options follow the
 // Elastic Beats and ECS naming where they exist; see the NOTICE file next to

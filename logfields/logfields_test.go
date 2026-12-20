@@ -176,7 +176,7 @@ func TestCompileErrors(t *testing.T) {
 		"json no keys":     {Program: "p", Kind: "json"},
 		"raw with keys":    {Program: "p", Kind: "raw", Keys: []Key{{From: "a"}}},
 		"dup key name":     {Program: "p", Kind: "kv", Keys: []Key{{From: "a"}, {From: "b", Name: "a"}}},
-		"bad type":         {Program: "p", Kind: "kv", Keys: []Key{{From: "a", Type: "float"}}},
+		"bad type":         {Program: "p", Kind: "kv", Keys: []Key{{From: "a", Type: "double"}}},
 		"dissect no pat":   {Program: "p", Kind: "dissect"},
 		"dissect undecl":   {Program: "p", Kind: "dissect", Patterns: []string{"%{a} %{b}"}, Out: []Out{{"a", ""}}},
 		"dissect append":   {Program: "p", Kind: "dissect", Patterns: []string{"%{+a} %{b}"}, Out: []Out{{"a", ""}, {"b", ""}}},
