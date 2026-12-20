@@ -44,3 +44,9 @@ NOTES: runners: use `agent-skills-test-runner` or `general-purpose` haiku; test-
 - L2 chained dissect -> kv loses Trunc (kv restore clears it) while Apply still returns Hit.
 - L4 `{"user":{"a":1},"user":"x"}` captures user=x (nested wanted value does not set the seen bit).
 - L5 no mark/restore around a custom HandFunc; Compile does not reject duplicate HandFunc names; json rule rejects legal keys containing ' ' or '=' and accepts From with '\\' that can never match. (L3, the empty-user scanner Miss, is fixed in 6ce7516.)
+
+### Round 3 (Opus, frozen 6ce7516, run under the user's relayed override) and its fix 8446fea
+- Found 1 HIGH, 1 MED, 1 LOW. HIGH: validIP rejected real IPv6 zones (sshd logs fe80::1%eth0), so the genuine tail failed validation and an injected tail became the only valid candidate (forged ip). MED: a user name embedding a fake `ssh2: y` tail forced a Miss on password lines (attacker-chosen evasion). LOW: a bare `ssh2: ` yielded an empty sig.
+- Fixed in 8446fea: validIP accepts a zone [A-Za-z0-9._-]+ after the hex address; sshdAuthTail admits a `: <sig>` tail only for publickey and hostbased (every other method ends at ssh2, so the tail is unique by construction); empty sig is not a candidate. Tests with negative controls in review_test.go: zone with injected tail (Hit, real ip), zone plain, password user embedding a full tail (Hit), publickey ambiguity (Miss), bad zone char (Miss), password with sig text (Miss), bare `ssh2: ` (Miss).
+- Verified: gofmt, go vet, `go test -p 1 -race ./logfields/` green; x86 smoke sshd Body 767.5 ns/op, Full 1073 ns/op, 0 allocs. NOT re-run on the Pi, and NO round 4 review (denied by the round cap): the fix rests on the targeted tests above.
+- Lesson: an "exactly one candidate validates" rule is only as sound as the validator's acceptance of every genuine server-written value.
