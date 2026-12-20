@@ -27,6 +27,19 @@ func TestSSHDInjectionAnchorsOnServerTail(t *testing.T) {
 		{"ipv6 zone, injected tail in user",
 			"Failed password for invalid user a from 203.0.113.5 port 1 ssh2: z from fe80::1%eth0 port 5555 ssh2",
 			"a from 203.0.113.5 port 1 ssh2: z", "fe80::1%eth0", "5555"},
+		// Round 4 review MED: gssapi (and hostbased) carry ": <info>" and must Hit.
+		{"gssapi-with-mic carries the display name",
+			"Accepted gssapi-with-mic for alice from 10.0.0.5 port 50000 ssh2: alice@EXAMPLE.COM",
+			"alice", "10.0.0.5", "50000"},
+		{"gssapi-keyex carries the display name",
+			"Accepted gssapi-keyex for alice from 10.0.0.5 port 50001 ssh2: alice@EXAMPLE.COM",
+			"alice", "10.0.0.5", "50001"},
+		{"hostbased carries the key",
+			"Accepted hostbased for bob from 10.0.0.6 port 40000 ssh2: RSA SHA256:abc",
+			"bob", "10.0.0.6", "40000"},
+		{"exotic interface name zone",
+			"Accepted password for bob from fe80::1%lan+ port 22 ssh2",
+			"bob", "fe80::1%lan+", "22"},
 		{"ipv6 zone plain",
 			"Accepted password for bob from fe80::1%enp3s0 port 22 ssh2",
 			"bob", "fe80::1%enp3s0", "22"},
@@ -65,7 +78,13 @@ func TestSSHDInjectionAnchorsOnServerTail(t *testing.T) {
 		// second is a certificate key id (client-chosen) after the real tail.
 		"Failed publickey for invalid user a from 10.9.9.9 port 1 ssh2: z from 203.0.113.5 port 5555 ssh2",
 		"Failed publickey for root from 1.2.3.4 port 22 ssh2: ",
-		"Failed password for x from fe80::1%e!h0 port 22 ssh2",
+		"Failed password for x from fe80::1%a%b port 22 ssh2",
+		"Failed password for x from fe80::1% port 22 ssh2",
+		"Failed password for x from %eth0 port 22 ssh2",
+		// Round 4 review LOW: the zone-acceptance control on a sig-bearing method.
+		// Without zone support the injected tail would be the only candidate.
+		"Failed publickey for invalid user a from 203.0.113.5 port 1 ssh2: z from fe80::1%eth0 port 5555 ssh2: ED25519 SHA256:x",
+		"Failed publickey for invalid user a from 6.6.6.6 port 1 ssh2: z from fe80::1%lan+ port 22 ssh2: ED25519 SHA256:x",
 		"Failed password for x from 1.2.3.4 port 22 ssh2: sig",
 		"Failed publickey for root from 203.0.113.5 port 5555 ssh2: ED25519-CERT SHA256:abc ID x from 6.6.6.6 port 22 ssh2: (serial 1) CA ED25519 SHA256:def",
 	} {
