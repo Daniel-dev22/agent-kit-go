@@ -20,8 +20,9 @@ const (
 // (name, type) pairs IS the field catalogue: nothing is discovered by scanning
 // data. A type is a promise to the consumer about what the field is MEANT to
 // hold; this package neither validates nor converts it, and a value can be
-// anything the log line contained. A consumer that needs an integer, an
-// address or a member of an enum must parse the raw bytes and handle failure.
+// anything the log line contained. A consumer that needs an integer, a float,
+// a boolean, an address or a member of an enum must parse the raw bytes and
+// handle failure. Type names are case-sensitive: "Float" is refused.
 type OutType uint8
 
 const (
@@ -29,6 +30,8 @@ const (
 	TypeEnum
 	TypeIP
 	TypeInt
+	TypeFloat // a finite float64 the consumer parses; never validated here
+	TypeBool  // exactly true or false; never validated here
 )
 
 func parseOutType(s string) (OutType, error) {
@@ -41,6 +44,10 @@ func parseOutType(s string) (OutType, error) {
 		return TypeIP, nil
 	case "int":
 		return TypeInt, nil
+	case "float":
+		return TypeFloat, nil
+	case "bool":
+		return TypeBool, nil
 	}
 	return TypeText, fmt.Errorf("logfields: unknown field type %q", s)
 }
@@ -48,7 +55,7 @@ func parseOutType(s string) (OutType, error) {
 // Out is one declared output field.
 type Out struct {
 	Name string
-	Type string // text | enum | ip | int
+	Type string // text | enum | ip | int | float | bool
 }
 
 // Key maps a source key to an emitted field. Name defaults to From.
