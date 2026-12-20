@@ -101,7 +101,11 @@ func validIP(b []byte) bool {
 		// sshd logs a link-local peer with its scope name (getnameinfo
 		// NI_NUMERICHOST), e.g. fe80::1%eth0: the zone is an interface name.
 		for _, c := range zone {
-			if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '.' || c == '_' || c == '-') {
+			// Linux dev_valid_name rejects only '/', ':', whitespace and NUL, so
+			// names like lan+ or eth#1 are legal: refuse only space, '%' and control
+			// bytes (a narrower set would reject a real tail and make an injected
+			// one unique).
+			if c <= ' ' || c == 0x7f || c == '%' {
 				return false
 			}
 		}
@@ -129,9 +133,9 @@ func validIP(b []byte) bool {
 // "invalid user " (scanners send one). Allocation free: a candidate costs one
 // IndexByte-style scan, and the common line has exactly one " from ".
 //
-// allowSig is true only for the methods whose server tail can carry ": <sig>"
-// (publickey, hostbased). For every other method (password, keyboard-interactive,
-// none, gssapi) sshd ends the line at "ssh2", so a candidate followed by more text
+// allowSig is true only for the methods whose server tail can carry ": <info>"
+// (publickey, hostbased, gssapi-with-mic, gssapi-keyex). For every other method
+// (password, keyboard-interactive, none) sshd ends the line at "ssh2", so a candidate followed by more text
 // is client text and is skipped: the tail is then unique by construction, and a
 // client cannot force a Miss by embedding a fake tail in its user name.
 func sshdAuthTail(b []byte, allowEmpty, allowSig bool) (user, ip, port, sig []byte, ok bool) {
@@ -205,7 +209,10 @@ func handSSHD(line []byte, out *Fields) Result {
 			return Miss
 		}
 		invalid := c.lit(dInvalid)
-		allowSig := string(method) == "publickey" || string(method) == "hostbased"
+		// The methods whose server tail carries ": <info>": the key (publickey,
+		// hostbased) and the GSSAPI display name (auth2_record_info in auth2-gss.c).
+		allowSig := string(method) == "publickey" || string(method) == "hostbased" ||
+			string(method) == "gssapi-with-mic" || string(method) == "gssapi-keyex"
 		user, ip, port, sig, ok := sshdAuthTail(c.b, invalid, allowSig)
 		if !ok {
 			return Miss
