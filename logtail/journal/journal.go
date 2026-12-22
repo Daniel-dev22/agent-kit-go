@@ -1,6 +1,7 @@
 package journal
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -67,6 +68,10 @@ const (
 	// and mtime) goes without its file_id being compared: a same-size rewrite can
 	// land inside one coarse mtime tick.
 	recheckEvery = time.Minute
+	// unitField is the journal field ExcludeUnits matches; maxExcludeUnits bounds the
+	// list (it is scanned linearly per entry).
+	unitField       = "_SYSTEMD_UNIT"
+	maxExcludeUnits = 16
 )
 
 // Config configures a Journal. Zero values take the documented defaults.
@@ -82,6 +87,12 @@ type Config struct {
 	Include []string
 	// Fields are the field names decoded into Entry.Values, in order.
 	Fields []string
+	// ExcludeUnits are exact _SYSTEMD_UNIT values whose entries are not delivered
+	// (a unit already shipped by another source, e.g. a syslog file). An excluded
+	// entry still advances the cursor, so it is never replayed and never stalls a
+	// Poll, and it is counted in Stats.Excluded rather than silently lost.
+	// _SYSTEMD_UNIT must be one of Fields; at most maxExcludeUnits entries.
+	ExcludeUnits []string
 	// MaxEntries bounds the entries per Poll (default 2000).
 	MaxEntries int
 	// MaxBatchBytes bounds the field-value bytes of one batch (default 8 MiB).
@@ -168,7 +179,10 @@ type Stats struct {
 	SkippedReplay uint64
 	// Duplicates counts entries skipped because their sequence number was
 	// already delivered (the same journal present in two directories).
-	Duplicates                uint64
+	Duplicates uint64
+	// Excluded counts entries skipped because their _SYSTEMD_UNIT is in
+	// Config.ExcludeUnits: read, cursor advanced, not delivered.
+	Excluded                  uint64
 	CorruptEntries            uint64
 	CorruptFiles              uint64
 	FieldErrors, DecodeErrors uint64
@@ -240,6 +254,8 @@ type Journal struct {
 	mu      sync.Mutex
 	cfg     Config
 	fields  map[string]int
+	unitIdx int      // Values index of _SYSTEMD_UNIT; meaningful only when excl is non-empty
+	excl    [][]byte // cfg.ExcludeUnits as bytes: a handful of units, so a linear bytes.Equal beats hashing
 	files   map[fileKey]*slot
 	order   []*slot
 	gone    []*slot // removed files with unread entries, drained through the open fd
@@ -316,6 +332,23 @@ func New(cfg Config) (*Journal, error) {
 		}
 		j.fields[f] = i
 	}
+	if len(cfg.ExcludeUnits) > 0 {
+		if len(cfg.ExcludeUnits) > maxExcludeUnits {
+			return nil, fmt.Errorf("journal: %d ExcludeUnits exceeds the limit of %d", len(cfg.ExcludeUnits), maxExcludeUnits)
+		}
+		idx, ok := j.fields[unitField]
+		if !ok {
+			return nil, fmt.Errorf("journal: ExcludeUnits requires %s in Fields", unitField)
+		}
+		j.unitIdx = idx
+		j.excl = make([][]byte, 0, len(cfg.ExcludeUnits))
+		for _, u := range cfg.ExcludeUnits {
+			if u == "" {
+				return nil, errors.New("journal: empty ExcludeUnits entry")
+			}
+			j.excl = append(j.excl, []byte(u))
+		}
+	}
 	st, reset, err := loadState(cfg.StatePath)
 	if err != nil {
 		return nil, fmt.Errorf("journal: load state: %w", err)
@@ -327,6 +360,21 @@ func New(cfg Config) (*Journal, error) {
 	}
 	j.pos, j.posSet = st.Cursor, st.Set
 	return j, nil
+}
+
+// excluded reports whether e's _SYSTEMD_UNIT is in the exclude list. An entry
+// with no unit (a nil value) is never excluded.
+func (j *Journal) excluded(e *Entry) bool {
+	u := e.Values[j.unitIdx]
+	if len(u) == 0 {
+		return false
+	}
+	for _, x := range j.excl {
+		if bytes.Equal(u, x) {
+			return true
+		}
+	}
+	return false
 }
 
 // FieldIndex returns the Values index of a configured field.
@@ -902,19 +950,38 @@ func contains(s []*slot, x *slot) bool {
 // valSlab hands out the Values slices of one batch from a few backing arrays
 // instead of one allocation per entry.
 type valSlab struct {
-	vals [][]byte
+	buf  [][]byte
+	off  int
 	n    int
 	grow int
 }
 
 func (v *valSlab) take() [][]byte {
-	if len(v.vals) < v.n {
+	if len(v.buf)-v.off < v.n {
 		v.grow = min(max(v.grow*2, 8), 256)
-		v.vals = make([][]byte, v.n*v.grow)
+		v.buf = make([][]byte, v.n*v.grow)
+		v.off = 0
 	}
-	s := v.vals[:v.n:v.n]
-	v.vals = v.vals[v.n:]
+	s := v.buf[v.off : v.off+v.n : v.off+v.n]
+	v.off += v.n
 	return s
+}
+
+// release gives back the slice the last take returned, cleared, so an excluded
+// entry costs no slab space and no allocation.
+func (v *valSlab) release(s [][]byte) {
+	clear(s)
+	v.off -= v.n
+}
+
+// drop hands back everything one entry took from the arena and the slab. Every path that drops an entry
+// (excluded, corrupt, unsupported, duplicate) calls it when an exclude list is configured, or the entry's
+// decoded values stay held, and uncounted by MaxBatchBytes, until the batch is acknowledged. It is a method,
+// not a closure over the read loop's locals: a closure capturing slab moved it to the heap and cost one
+// allocation per excluded entry (TestExcludeAllDrainAllocs: 1.01 per entry, want < 0.1).
+func (v *valSlab) drop(a *arena, m arenaMark, s [][]byte) {
+	a.release(m)
+	v.release(s)
 }
 
 // read decodes entries, in file order, into b. One Poll examines at most
@@ -923,6 +990,7 @@ func (v *valSlab) take() [][]byte {
 func (j *Journal) read(b *Batch, a *arena) []error {
 	var errs []error
 	slab := valSlab{n: len(j.fields)}
+	track := len(j.excl) > 0
 	attempts, held := 0, 0
 	full := func() bool {
 		return len(b.Entries) >= j.cfg.MaxEntries || held >= j.cfg.MaxBatchBytes || attempts >= j.cfg.MaxAttempts
@@ -937,6 +1005,13 @@ func (j *Journal) read(b *Batch, a *arena) []error {
 			s.next++
 			attempts++
 			j.stats.EntriesRead++
+			// With an exclude list, remember the arena and slab position so an excluded
+			// entry's decoded values are released at once instead of staying held (and
+			// uncounted by MaxBatchBytes) until the batch is acknowledged.
+			var amark arenaMark
+			if track {
+				amark = a.mark()
+			}
 			e := Entry{Values: slab.take()}
 			if err := f.readEntry(i, a, &e); err != nil {
 				if errors.Is(err, ErrUnsupported) {
@@ -944,6 +1019,9 @@ func (j *Journal) read(b *Batch, a *arena) []error {
 					// the rest of the file; the report is once per file.
 					j.stats.UnsupportedObjects++
 					j.stats.Gaps++
+					if track {
+						slab.drop(a, amark, e.Values)
+					}
 					if !s.objWarn {
 						s.objWarn = true
 						errs = append(errs, fmt.Errorf("%s: %w", f.path, err))
@@ -951,10 +1029,16 @@ func (j *Journal) read(b *Batch, a *arena) []error {
 					continue
 				}
 				j.stats.CorruptEntries++
+				if track {
+					slab.drop(a, amark, e.Values)
+				}
 				continue
 			}
 			if j.posSet && e.SeqnumID == j.pos.SeqnumID && e.Seqnum <= j.pos.Seqnum {
 				j.stats.Duplicates++
+				if track {
+					slab.drop(a, amark, e.Values)
+				}
 				continue
 			}
 			// A file positioned by realtime across a sequence id has no seqnum to
@@ -963,6 +1047,9 @@ func (j *Journal) read(b *Batch, a *arena) []error {
 			// early must not re-deliver it).
 			if s.byRT && j.posSet && e.SeqnumID != j.pos.SeqnumID && e.Realtime <= j.pos.Realtime {
 				j.stats.Duplicates++
+				if track {
+					slab.drop(a, amark, e.Values)
+				}
 				continue
 			}
 			if j.last.ok && j.last.id == e.SeqnumID && e.Seqnum > j.last.seq+1 {
@@ -979,6 +1066,16 @@ func (j *Journal) read(b *Batch, a *arena) []error {
 			s.checked = true
 			j.last = seqPos{id: e.SeqnumID, seq: e.Seqnum, ok: true}
 			j.pos, j.posSet = e.Cursor(), true
+			if track && j.excluded(&e) {
+				// Read and positioned (never replayed), but not delivered. dirty makes a
+				// Poll that delivers nothing still persist the cursor. Its values are
+				// released and the chunks they came from are kept for the next entry, so a
+				// run of excluded entries allocates nothing per entry.
+				j.stats.Excluded++
+				j.dirty = true
+				slab.drop(a, amark, e.Values)
+				continue
+			}
 			j.stats.EntriesEmitted++
 			for _, v := range e.Values {
 				held += len(v)

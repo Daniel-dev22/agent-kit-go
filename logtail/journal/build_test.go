@@ -21,6 +21,7 @@ type jfile struct {
 	rtBack        func(n int) uint64 // optional backward clock step: subtracted from entry n's realtime
 	seqs          map[int]uint64     // optional explicit seqnum of entry n (journald numbers one counter across files)
 	uniqueMsg     []byte             // optional zstd frame: every MESSAGE gets its OWN data object with this payload
+	unitOf        func(n int) string // optional _SYSTEMD_UNIT of entry n; "" or nil leaves the field out
 
 	buf    []byte
 	data   map[string]uint64
@@ -132,7 +133,13 @@ func (b *jfile) addEntry(msg string, corrupt bool) {
 	le.PutUint64(body[8:], rt)
 	le.PutUint64(body[16:], uint64(b.n)*10)
 	body[24] = 0xAB // boot id
-	for _, f := range fieldsOf(msg) {
+	fields := fieldsOf(msg)
+	if b.unitOf != nil {
+		if u := b.unitOf(b.n); u != "" {
+			fields = append(fields, "_SYSTEMD_UNIT="+u)
+		}
+	}
+	for _, f := range fields {
 		d := b.dataObject(f)
 		if b.compact {
 			body = le.AppendUint32(body, uint32(d))

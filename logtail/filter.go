@@ -29,6 +29,11 @@ type Info struct {
 	// byte because of their timestamp, so a classifier returns the line with
 	// its timestamp stripped. Empty means "compare the whole line".
 	Key []byte
+	// BypassFloor keeps a line that is below the severity floor (a classifier's
+	// "this is control-plane trouble whatever its level"). It never bypasses the
+	// program drop list or the rate cap, and a line that was not below the floor is
+	// not counted as bypassed.
+	BypassFloor bool
 }
 
 // Classifier inspects one line. It runs once per line on the hot path and must
@@ -41,6 +46,7 @@ const (
 	keep verdict = iota
 	dropProgram
 	dropSeverity
+	keepBypass // below the floor, kept by Info.BypassFloor: counted, then handled as keep
 )
 
 // Drop reasons, the keys of Stats.DroppedByReason.
@@ -137,7 +143,13 @@ func (f *filter) admit(src SourceConfig, line []byte) (Info, verdict) {
 			floor = src.MinSeverity
 		}
 		if info.Severity < floor {
-			return info, dropSeverity
+			if !info.BypassFloor {
+				return info, dropSeverity
+			}
+			if info.Key == nil {
+				info.Key = line
+			}
+			return info, keepBypass
 		}
 	}
 	if info.Key == nil {

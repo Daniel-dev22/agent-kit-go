@@ -32,6 +32,9 @@ const (
 	TypeInt
 	TypeFloat // a finite float64 the consumer parses; never validated here
 	TypeBool  // exactly true or false; never validated here
+	// TypeDuration is a Go-syntax duration ("126.391752ms", "1h2m3s") the consumer
+	// converts to integer nanoseconds; never validated here.
+	TypeDuration
 )
 
 func parseOutType(s string) (OutType, error) {
@@ -48,6 +51,8 @@ func parseOutType(s string) (OutType, error) {
 		return TypeFloat, nil
 	case "bool":
 		return TypeBool, nil
+	case "duration":
+		return TypeDuration, nil
 	}
 	return TypeText, fmt.Errorf("logfields: unknown field type %q", s)
 }
@@ -55,7 +60,7 @@ func parseOutType(s string) (OutType, error) {
 // Out is one declared output field.
 type Out struct {
 	Name string
-	Type string // text | enum | ip | int | float | bool
+	Type string // text | enum | ip | int | float | bool | duration
 }
 
 // Key maps a source key to an emitted field. Name defaults to From.
@@ -347,8 +352,16 @@ func (r *Rule) compileKeys(keys []Key, declared map[string]OutType) error {
 	pairs := make([][2]string, len(keys))
 	seenName := make(map[string]bool, len(keys))
 	seenFrom := make(map[string]bool, len(keys))
+	// A kv stage tokenises on space and '=', so a source key holding one could never
+	// match. A JSON member name is compared byte for byte against the raw (still escaped) bytes of
+	// the document, so a space, tab or '=' in it is legal and matches; a '"' or a backslash could
+	// only appear escaped there (json.go never matches an escaped key), so both are refused.
+	never := " =\t\""
+	if r.kind == KindJSON {
+		never = "\"\\"
+	}
 	for i, k := range keys {
-		if k.From == "" || strings.ContainsAny(k.From, " =\t\"") {
+		if k.From == "" || strings.ContainsAny(k.From, never) {
 			return fmt.Errorf("key %d: source name %q is empty or can never match", i, k.From)
 		}
 		if seenFrom[k.From] {
