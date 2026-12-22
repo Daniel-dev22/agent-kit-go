@@ -1,6 +1,7 @@
 package journal
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -67,6 +68,10 @@ const (
 	// and mtime) goes without its file_id being compared: a same-size rewrite can
 	// land inside one coarse mtime tick.
 	recheckEvery = time.Minute
+	// unitField is the journal field ExcludeUnits matches; maxExcludeUnits bounds the
+	// list (it is scanned linearly per entry).
+	unitField       = "_SYSTEMD_UNIT"
+	maxExcludeUnits = 16
 )
 
 // Config configures a Journal. Zero values take the documented defaults.
@@ -82,6 +87,12 @@ type Config struct {
 	Include []string
 	// Fields are the field names decoded into Entry.Values, in order.
 	Fields []string
+	// ExcludeUnits are exact _SYSTEMD_UNIT values whose entries are not delivered
+	// (a unit already shipped by another source, e.g. a syslog file). An excluded
+	// entry still advances the cursor, so it is never replayed and never stalls a
+	// Poll, and it is counted in Stats.Excluded rather than silently lost.
+	// _SYSTEMD_UNIT must be one of Fields; at most maxExcludeUnits entries.
+	ExcludeUnits []string
 	// MaxEntries bounds the entries per Poll (default 2000).
 	MaxEntries int
 	// MaxBatchBytes bounds the field-value bytes of one batch (default 8 MiB).
@@ -168,7 +179,10 @@ type Stats struct {
 	SkippedReplay uint64
 	// Duplicates counts entries skipped because their sequence number was
 	// already delivered (the same journal present in two directories).
-	Duplicates                uint64
+	Duplicates uint64
+	// Excluded counts entries skipped because their _SYSTEMD_UNIT is in
+	// Config.ExcludeUnits: read, cursor advanced, not delivered.
+	Excluded                  uint64
 	CorruptEntries            uint64
 	CorruptFiles              uint64
 	FieldErrors, DecodeErrors uint64
@@ -240,6 +254,8 @@ type Journal struct {
 	mu      sync.Mutex
 	cfg     Config
 	fields  map[string]int
+	unitIdx int      // Values index of _SYSTEMD_UNIT; meaningful only when excl is non-empty
+	excl    [][]byte // cfg.ExcludeUnits as bytes: a handful of units, so a linear bytes.Equal beats hashing
 	files   map[fileKey]*slot
 	order   []*slot
 	gone    []*slot // removed files with unread entries, drained through the open fd
@@ -316,6 +332,23 @@ func New(cfg Config) (*Journal, error) {
 		}
 		j.fields[f] = i
 	}
+	if len(cfg.ExcludeUnits) > 0 {
+		if len(cfg.ExcludeUnits) > maxExcludeUnits {
+			return nil, fmt.Errorf("journal: %d ExcludeUnits exceeds the limit of %d", len(cfg.ExcludeUnits), maxExcludeUnits)
+		}
+		idx, ok := j.fields[unitField]
+		if !ok {
+			return nil, fmt.Errorf("journal: ExcludeUnits requires %s in Fields", unitField)
+		}
+		j.unitIdx = idx
+		j.excl = make([][]byte, 0, len(cfg.ExcludeUnits))
+		for _, u := range cfg.ExcludeUnits {
+			if u == "" {
+				return nil, errors.New("journal: empty ExcludeUnits entry")
+			}
+			j.excl = append(j.excl, []byte(u))
+		}
+	}
 	st, reset, err := loadState(cfg.StatePath)
 	if err != nil {
 		return nil, fmt.Errorf("journal: load state: %w", err)
@@ -327,6 +360,21 @@ func New(cfg Config) (*Journal, error) {
 	}
 	j.pos, j.posSet = st.Cursor, st.Set
 	return j, nil
+}
+
+// excluded reports whether e's _SYSTEMD_UNIT is in the exclude list. An entry
+// with no unit (a nil value) is never excluded.
+func (j *Journal) excluded(e *Entry) bool {
+	u := e.Values[j.unitIdx]
+	if len(u) == 0 {
+		return false
+	}
+	for _, x := range j.excl {
+		if bytes.Equal(u, x) {
+			return true
+		}
+	}
+	return false
 }
 
 // FieldIndex returns the Values index of a configured field.
@@ -923,6 +971,7 @@ func (v *valSlab) take() [][]byte {
 func (j *Journal) read(b *Batch, a *arena) []error {
 	var errs []error
 	slab := valSlab{n: len(j.fields)}
+	track := len(j.excl) > 0
 	attempts, held := 0, 0
 	full := func() bool {
 		return len(b.Entries) >= j.cfg.MaxEntries || held >= j.cfg.MaxBatchBytes || attempts >= j.cfg.MaxAttempts
@@ -937,6 +986,14 @@ func (j *Journal) read(b *Batch, a *arena) []error {
 			s.next++
 			attempts++
 			j.stats.EntriesRead++
+			// With an exclude list, remember the arena and slab position so an excluded
+			// entry's decoded values are released at once instead of staying held (and
+			// uncounted by MaxBatchBytes) until the batch is acknowledged.
+			var amark []byte
+			var smark valSlab
+			if track {
+				amark, smark = a.cur, slab
+			}
 			e := Entry{Values: slab.take()}
 			if err := f.readEntry(i, a, &e); err != nil {
 				if errors.Is(err, ErrUnsupported) {
@@ -979,6 +1036,15 @@ func (j *Journal) read(b *Batch, a *arena) []error {
 			s.checked = true
 			j.last = seqPos{id: e.SeqnumID, seq: e.Seqnum, ok: true}
 			j.pos, j.posSet = e.Cursor(), true
+			if track && j.excluded(&e) {
+				// Read and positioned (never replayed), but not delivered. dirty makes a
+				// Poll that delivers nothing still persist the cursor. Its values are
+				// released: restoring the marks leaves any chunk allocated for it unreferenced.
+				j.stats.Excluded++
+				j.dirty = true
+				a.cur, slab = amark, smark
+				continue
+			}
 			j.stats.EntriesEmitted++
 			for _, v := range e.Values {
 				held += len(v)
