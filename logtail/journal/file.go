@@ -312,11 +312,35 @@ func (j *file) firstAfter(v uint64, bySeq bool) uint64 {
 }
 
 // arena hands out value slices from chunks owned by one batch.
-type arena struct{ cur []byte }
+type arena struct {
+	cur []byte
+	gen uint32 // bumped on every new chunk, so a mark can tell whether cur is still its chunk
+}
+
+// arenaMark is a position in the arena: the chunk generation and the bytes used.
+type arenaMark struct {
+	gen uint32
+	n   int
+}
+
+func (a *arena) mark() arenaMark { return arenaMark{a.gen, len(a.cur)} }
+
+// release gives back everything copied since m. In the same chunk that is a length
+// rewind; if a chunk was allocated since, the new chunk is kept (rewound to empty)
+// rather than dropped, so a run of released entries reuses one chunk instead of
+// allocating one per entry.
+func (a *arena) release(m arenaMark) {
+	if a.gen == m.gen {
+		a.cur = a.cur[:m.n]
+		return
+	}
+	a.cur = a.cur[:0]
+}
 
 func (a *arena) copy(v []byte) []byte {
 	if len(v) > cap(a.cur)-len(a.cur) {
 		a.cur = make([]byte, 0, max(64<<10, len(v)))
+		a.gen++
 	}
 	s := len(a.cur)
 	a.cur = append(a.cur, v...)

@@ -79,17 +79,22 @@ func benchExcludeRun(b *testing.B, unitOf func(int) string, exclude []string, wa
 			b.Fatal(err)
 		}
 		entries := 0
+		// Poll returns nil whenever it delivers nothing, even when it read, excluded
+		// and advanced past entries, so drain until a Poll reads nothing new.
 		for {
+			before := j.Stats().EntriesRead
 			batch, err := j.Poll()
 			if err != nil {
 				b.Fatal(err)
 			}
-			if batch == nil {
-				break
+			if batch != nil {
+				entries += len(batch.Entries)
+				if err := j.Ack(batch); err != nil {
+					b.Fatal(err)
+				}
 			}
-			entries += len(batch.Entries)
-			if err := j.Ack(batch); err != nil {
-				b.Fatal(err)
+			if j.Stats().EntriesRead == before {
+				break
 			}
 		}
 		j.Close()

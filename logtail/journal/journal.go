@@ -950,19 +950,28 @@ func contains(s []*slot, x *slot) bool {
 // valSlab hands out the Values slices of one batch from a few backing arrays
 // instead of one allocation per entry.
 type valSlab struct {
-	vals [][]byte
+	buf  [][]byte
+	off  int
 	n    int
 	grow int
 }
 
 func (v *valSlab) take() [][]byte {
-	if len(v.vals) < v.n {
+	if len(v.buf)-v.off < v.n {
 		v.grow = min(max(v.grow*2, 8), 256)
-		v.vals = make([][]byte, v.n*v.grow)
+		v.buf = make([][]byte, v.n*v.grow)
+		v.off = 0
 	}
-	s := v.vals[:v.n:v.n]
-	v.vals = v.vals[v.n:]
+	s := v.buf[v.off : v.off+v.n : v.off+v.n]
+	v.off += v.n
 	return s
+}
+
+// release gives back the slice the last take returned, cleared, so an excluded
+// entry costs no slab space and no allocation.
+func (v *valSlab) release(s [][]byte) {
+	clear(s)
+	v.off -= v.n
 }
 
 // read decodes entries, in file order, into b. One Poll examines at most
@@ -989,10 +998,9 @@ func (j *Journal) read(b *Batch, a *arena) []error {
 			// With an exclude list, remember the arena and slab position so an excluded
 			// entry's decoded values are released at once instead of staying held (and
 			// uncounted by MaxBatchBytes) until the batch is acknowledged.
-			var amark []byte
-			var smark valSlab
+			var amark arenaMark
 			if track {
-				amark, smark = a.cur, slab
+				amark = a.mark()
 			}
 			e := Entry{Values: slab.take()}
 			if err := f.readEntry(i, a, &e); err != nil {
@@ -1039,10 +1047,12 @@ func (j *Journal) read(b *Batch, a *arena) []error {
 			if track && j.excluded(&e) {
 				// Read and positioned (never replayed), but not delivered. dirty makes a
 				// Poll that delivers nothing still persist the cursor. Its values are
-				// released: restoring the marks leaves any chunk allocated for it unreferenced.
+				// released and the chunks they came from are kept for the next entry, so a
+				// run of excluded entries allocates nothing per entry.
 				j.stats.Excluded++
 				j.dirty = true
-				a.cur, slab = amark, smark
+				a.release(amark)
+				slab.release(e.Values)
 				continue
 			}
 			j.stats.EntriesEmitted++
