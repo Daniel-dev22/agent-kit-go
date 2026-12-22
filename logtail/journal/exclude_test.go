@@ -255,6 +255,14 @@ func inArena(a *arena, v []byte) bool {
 // the bytes of the delivered entries. Without the release calls those 30
 // entries' message values stay in the arena, uncounted by MaxBatchBytes, and
 // len(a.cur) exceeds the delivered bytes.
+//
+// The corrupt and unsupported-object paths are not asserted here, and none can be
+// from this package: both fail inside readEntry before any value is copied into
+// the arena (field-level errors only bump FieldErrors and keep the entry), so the
+// arena holds nothing from them to release; the valSlab is local to read(), so
+// its offset cannot be observed from outside. Their release calls
+// (valSlab.drop) are the same one-line call as the duplicate path's, and removing
+// them changes no observable state, which is why no fixture can distinguish them.
 func TestExcludeListReleasesDroppedDuplicatesFromArena(t *testing.T) {
 	dir := t.TempDir()
 	s := newJ(true, false, 5, 1, 1_000_000)
