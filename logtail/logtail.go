@@ -173,9 +173,11 @@ type Stats struct {
 	// drop down so no loss is silent.
 	DroppedProgram, DroppedSeverity, DroppedRate, DroppedRateSecurity uint64
 	Collapsed                                                         uint64
-	DroppedByProgram                                                  map[string]uint64
-	DroppedBySource                                                   map[string]uint64
-	DroppedByReason                                                   map[string]uint64
+	// BypassedFloor counts lines kept below the severity floor by Info.BypassFloor.
+	BypassedFloor    uint64
+	DroppedByProgram map[string]uint64
+	DroppedBySource  map[string]uint64
+	DroppedByReason  map[string]uint64
 	// DroppedBySourceReason is the pair, keyed "source:reason".
 	DroppedBySourceReason map[string]uint64
 	// GraceTimeouts counts rotated or deleted files closed because the writer
@@ -947,6 +949,8 @@ func (t *Tailer) emit(s *source, r *reader, off int64, line []byte, truncated bo
 		t.stats.DroppedSeverity++
 		t.drop(s.cfg.Name, ReasonSeverity)
 		return
+	case keepBypass:
+		t.stats.BypassedFloor++
 	}
 	if t.f.collapse && s.runIdx >= 0 && bytes.Equal(s.runKey, info.Key) {
 		b.Lines[s.runIdx].Repeat++
