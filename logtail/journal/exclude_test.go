@@ -2,9 +2,11 @@ package journal
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"unsafe"
 )
 
 const (
@@ -233,5 +235,69 @@ func TestManyExcludedEntriesStayBounded(t *testing.T) {
 	st := j.Stats()
 	if st.Excluded-base.Excluded != 3000 || st.EntriesRead-base.EntriesRead != 3001 {
 		t.Fatalf("stats = %+v (base %+v)", st, base)
+	}
+}
+
+// inArena reports whether v aliases the chunk a.cur is carved from.
+func inArena(a *arena, v []byte) bool {
+	if len(v) == 0 || cap(a.cur) == 0 {
+		return false
+	}
+	lo := uintptr(unsafe.Pointer(unsafe.SliceData(a.cur)))
+	p := uintptr(unsafe.Pointer(unsafe.SliceData(v)))
+	return p >= lo && p < lo+uintptr(cap(a.cur))
+}
+
+// TestExcludeListReleasesDroppedDuplicatesFromArena pins the release on the
+// dropped-entry paths: with an exclude list configured, the 30 duplicate entries
+// (the cursor's realtime covers them, across a sequence id) must hand back the
+// arena bytes their decoded values took, so after read the arena holds exactly
+// the bytes of the delivered entries. Without the release calls those 30
+// entries' message values stay in the arena, uncounted by MaxBatchBytes, and
+// len(a.cur) exceeds the delivered bytes.
+func TestExcludeListReleasesDroppedDuplicatesFromArena(t *testing.T) {
+	dir := t.TempDir()
+	s := newJ(true, false, 5, 1, 1_000_000)
+	for i := 1; i <= 300; i++ {
+		if i >= 151 && i <= 230 { // unreadable entries around the first probe
+			s.addCorrupt(fmt.Sprintf("line %d", i))
+		} else {
+			s.add(fmt.Sprintf("line %d", i))
+		}
+	}
+	s.write(t, filepath.Join(dir, "system.journal"))
+	state := filepath.Join(t.TempDir(), "state.json")
+	cur := `{"version":1,"set":true,"cursor":{"seqnum_id":"ff000000000000000000000000000000","seqnum":9,"realtime_usec":1259000}}`
+	if err := os.WriteFile(state, []byte(cur), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	j := excludeJournal(t, dir, state, []string{k3sUnit})
+	if len(j.excl) == 0 {
+		t.Fatal("exclude list not configured, the tracked paths are not exercised")
+	}
+
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.scan()
+	b := &Batch{}
+	var a arena
+	j.read(b, &a)
+
+	if j.stats.Duplicates != 30 || len(b.Entries) != 40 {
+		t.Fatalf("duplicates %d delivered %d, want 30 and 40", j.stats.Duplicates, len(b.Entries))
+	}
+	want := 0
+	for _, e := range b.Entries {
+		for _, v := range e.Values {
+			if inArena(&a, v) {
+				want += len(v)
+			}
+		}
+	}
+	if want == 0 {
+		t.Fatal("no delivered value lives in the arena, the assertion would be vacuous")
+	}
+	if got := len(a.cur); got != want {
+		t.Fatalf("arena holds %d bytes, delivered entries account for %d: dropped entries were not released", got, want)
 	}
 }

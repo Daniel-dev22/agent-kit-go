@@ -14,6 +14,9 @@ import (
 // must not allocate per entry: the arena and value slab keep the chunks they took
 // for the next entry instead of dropping one 64 KiB chunk per excluded entry.
 func TestExcludeAllDrainAllocs(t *testing.T) {
+	if raceEnabled {
+		t.Skip("allocation counts are not valid under the race detector (run without -race)")
+	}
 	dir := t.TempDir()
 	s := newJ(true, false, 5, 1, 1_000_000)
 	s.unitOf = func(int) string { return "k3s.service" }

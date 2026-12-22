@@ -150,7 +150,8 @@ func TestBypassFloorSecurityUnchanged(t *testing.T) {
 }
 
 // Repeat collapse still applies to bypassed lines: two identical bypassed lines
-// become one Line with Repeat 2, and both count as bypassed.
+// become one Line with Repeat 2. Only the emitted line counts as bypassed; the
+// collapsed repeat is counted by Collapsed.
 func TestBypassFloorRepeatCollapse(t *testing.T) {
 	tl, path, _ := floorTailer(t, func(c *Config) {
 		c.CollapseRepeats = true
@@ -162,8 +163,82 @@ func TestBypassFloorRepeatCollapse(t *testing.T) {
 	if b.Lines[0].Repeat != 2 {
 		t.Fatalf("repeat %d, want 2", b.Lines[0].Repeat)
 	}
-	if s := tl.Stats(); s.Collapsed != 1 || s.BypassedFloor != 2 {
-		t.Fatalf("Collapsed=%d BypassedFloor=%d, want 1/2", s.Collapsed, s.BypassedFloor)
+	if s := tl.Stats(); s.Collapsed != 1 || s.BypassedFloor != 1 {
+		t.Fatalf("Collapsed=%d BypassedFloor=%d, want 1/1", s.Collapsed, s.BypassedFloor)
+	}
+}
+
+// BypassedFloor is counted where the line is emitted, not where it is admitted.
+func TestBypassFloorCountedWhereEmitted(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	rateCap := func(c *Config) {
+		c.RatePerSec = 10
+		c.RateBurst = 10
+		c.Now = func() time.Time { return now }
+	}
+	// Ten admitted error lines drain the burst, so the bypass line after them is
+	// rate-capped.
+	var capped strings.Builder
+	for i := range 10 {
+		capped.WriteString("err " + itoaTest(i) + "\n")
+	}
+	capped.WriteString("info over\n")
+	cases := []struct {
+		name          string
+		mut           func(*Config)
+		body          string
+		wantDelivered int
+		wantEmitted   uint64
+		wantBypassed  uint64
+		wantCollapsed uint64
+		wantRate      uint64
+	}{
+		{
+			name:          "emitted bypass line",
+			body:          "info a\n",
+			wantDelivered: 1,
+			wantEmitted:   1,
+			wantBypassed:  1,
+		},
+		{
+			name:          "rate-capped bypass line",
+			mut:           rateCap,
+			body:          capped.String(),
+			wantDelivered: 10,
+			wantEmitted:   10,
+			wantRate:      1,
+		},
+		{
+			name: "bypass repeat collapsed",
+			mut: func(c *Config) {
+				c.CollapseRepeats = true
+			},
+			body:          "info r\ninfo r\n",
+			wantDelivered: 1,
+			wantEmitted:   1,
+			wantBypassed:  1,
+			wantCollapsed: 1,
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			tl, path, _ := floorTailer(t, c.mut)
+			b := floorPoll(t, tl, path, c.body)
+			got := 0
+			if b != nil {
+				got = len(b.Lines)
+			}
+			if got != c.wantDelivered {
+				t.Fatalf("delivered %d lines, want %d", got, c.wantDelivered)
+			}
+			s := tl.Stats()
+			if s.LinesEmitted != c.wantEmitted || s.BypassedFloor != c.wantBypassed ||
+				s.Collapsed != c.wantCollapsed || s.DroppedRate != c.wantRate {
+				t.Fatalf("LinesEmitted=%d BypassedFloor=%d Collapsed=%d DroppedRate=%d, want %d/%d/%d/%d",
+					s.LinesEmitted, s.BypassedFloor, s.Collapsed, s.DroppedRate,
+					c.wantEmitted, c.wantBypassed, c.wantCollapsed, c.wantRate)
+			}
+		})
 	}
 }
 

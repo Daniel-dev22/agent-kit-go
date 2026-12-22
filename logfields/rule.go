@@ -353,11 +353,12 @@ func (r *Rule) compileKeys(keys []Key, declared map[string]OutType) error {
 	seenName := make(map[string]bool, len(keys))
 	seenFrom := make(map[string]bool, len(keys))
 	// A kv stage tokenises on space and '=', so a source key holding one could never
-	// match. A JSON member name is compared byte for byte, so a space or tab in it
-	// is legal and matches; '=' and '"' stay refused everywhere.
+	// match. A JSON member name is compared byte for byte against the raw (still escaped) bytes of
+	// the document, so a space, tab or '=' in it is legal and matches; a '"' or a backslash could
+	// only appear escaped there (json.go never matches an escaped key), so both are refused.
 	never := " =\t\""
 	if r.kind == KindJSON {
-		never = "=\""
+		never = "\"\\"
 	}
 	for i, k := range keys {
 		if k.From == "" || strings.ContainsAny(k.From, never) {

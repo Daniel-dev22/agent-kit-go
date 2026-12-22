@@ -58,9 +58,10 @@ func TestJSONKeyWithSpaceOrTabCompilesAndExtracts(t *testing.T) {
 	}
 }
 
-// kv and dissect-then-kv tokenise on space and '=', so a source key holding
-// either can never match and must be refused at compile time. A '=' or '"' is
-// refused in a JSON key as well.
+// kv and dissect-then-kv tokenise on space, tab, '=' and '"', so a source key
+// holding any of them can never match and must be refused at compile time. A
+// JSON member name is matched against the raw escaped bytes, so only '"' and
+// '\' (which can only appear escaped there) are refused.
 func TestUnmatchableSourceKeysRefused(t *testing.T) {
 	refused := []Spec{
 		{Program: "p", Kind: "kv", Keys: []Key{{From: "a b"}}},
@@ -68,14 +69,36 @@ func TestUnmatchableSourceKeysRefused(t *testing.T) {
 		{Program: "p", Kind: "dissect", Patterns: []string{"%{lvl} %{rest}"}, Then: "kv",
 			Out:  []Out{{"lvl", "enum"}, {"rest", "text"}},
 			Keys: []Key{{From: "a b"}}},
-		{Program: "p", Kind: "json", Keys: []Key{{From: "a=b"}}},
 		{Program: "p", Kind: "json", Keys: []Key{{From: `a"b`}}},
+		{Program: "p", Kind: "json", Keys: []Key{{From: `a\b`}}},
 		{Program: "p", Kind: "kv", Keys: []Key{{From: "a=b"}}},
 	}
 	for i, sp := range refused {
 		if _, err := Compile([]Spec{sp}, nil); err == nil {
 			t.Errorf("spec %d (%s, from %q) must be refused", i, sp.Kind, sp.Keys[0].From)
 		}
+	}
+}
+
+// '=' is legal in a JSON member name (only kv tokenises on it), so a JSON key
+// holding one compiles and extracts its value byte for byte.
+func TestJSONKeyWithEqualsCompilesAndExtracts(t *testing.T) {
+	set, err := Compile([]Spec{{Program: "j", Kind: "json", Keys: []Key{{From: "x=y"}}}}, nil)
+	if err != nil {
+		t.Fatalf("json key %q must compile: %v", "x=y", err)
+	}
+	var f Fields
+	line := []byte(header(0, "j", 1) + `{"x=y":"v","other":1}`)
+	_, prog, msg := Split(line)
+	r := set.Lookup(prog)
+	if r == nil {
+		t.Fatal("no rule for program")
+	}
+	if res := r.Apply(msg, &f); res != Hit {
+		t.Fatalf("result %v want Hit", res)
+	}
+	if got := f.Map(); got["x=y"] != "v" || len(got) != 1 {
+		t.Errorf("got %v", got)
 	}
 }
 

@@ -974,6 +974,16 @@ func (v *valSlab) release(s [][]byte) {
 	v.off -= v.n
 }
 
+// drop hands back everything one entry took from the arena and the slab. Every path that drops an entry
+// (excluded, corrupt, unsupported, duplicate) calls it when an exclude list is configured, or the entry's
+// decoded values stay held, and uncounted by MaxBatchBytes, until the batch is acknowledged. It is a method,
+// not a closure over the read loop's locals: a closure capturing slab moved it to the heap and cost one
+// allocation per excluded entry (TestExcludeAllDrainAllocs: 1.01 per entry, want < 0.1).
+func (v *valSlab) drop(a *arena, m arenaMark, s [][]byte) {
+	a.release(m)
+	v.release(s)
+}
+
 // read decodes entries, in file order, into b. One Poll examines at most
 // MaxAttempts entries (returned or not), returns at most MaxEntries and stops
 // once MaxBatchBytes of values are held; the rest waits for the next Poll.
@@ -1009,6 +1019,9 @@ func (j *Journal) read(b *Batch, a *arena) []error {
 					// the rest of the file; the report is once per file.
 					j.stats.UnsupportedObjects++
 					j.stats.Gaps++
+					if track {
+						slab.drop(a, amark, e.Values)
+					}
 					if !s.objWarn {
 						s.objWarn = true
 						errs = append(errs, fmt.Errorf("%s: %w", f.path, err))
@@ -1016,10 +1029,16 @@ func (j *Journal) read(b *Batch, a *arena) []error {
 					continue
 				}
 				j.stats.CorruptEntries++
+				if track {
+					slab.drop(a, amark, e.Values)
+				}
 				continue
 			}
 			if j.posSet && e.SeqnumID == j.pos.SeqnumID && e.Seqnum <= j.pos.Seqnum {
 				j.stats.Duplicates++
+				if track {
+					slab.drop(a, amark, e.Values)
+				}
 				continue
 			}
 			// A file positioned by realtime across a sequence id has no seqnum to
@@ -1028,6 +1047,9 @@ func (j *Journal) read(b *Batch, a *arena) []error {
 			// early must not re-deliver it).
 			if s.byRT && j.posSet && e.SeqnumID != j.pos.SeqnumID && e.Realtime <= j.pos.Realtime {
 				j.stats.Duplicates++
+				if track {
+					slab.drop(a, amark, e.Values)
+				}
 				continue
 			}
 			if j.last.ok && j.last.id == e.SeqnumID && e.Seqnum > j.last.seq+1 {
@@ -1051,8 +1073,7 @@ func (j *Journal) read(b *Batch, a *arena) []error {
 				// run of excluded entries allocates nothing per entry.
 				j.stats.Excluded++
 				j.dirty = true
-				a.release(amark)
-				slab.release(e.Values)
+				slab.drop(a, amark, e.Values)
 				continue
 			}
 			j.stats.EntriesEmitted++
