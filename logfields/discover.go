@@ -55,24 +55,45 @@ type DiscoveryStats struct {
 	LineCapped uint64 // captures dropped because the line had no free slot
 }
 
-type verdict struct {
-	name string
-	ok   bool
-}
+// maxPredict bounds the key-order predictor: positions past it fall back to the
+// verdict map.
+const maxPredict = 64
+
+// maxLinearCatalog is the curated-name count up to which the collision check is a
+// scan of a short slice (length filter, then memeq) instead of a map lookup.
+const maxLinearCatalog = 8
 
 // Discovery is the per-goroutine state of discovery for one rule.
+//
+// names maps a key to its verdict: a value >= 0 is the id of an interned name
+// (an index into ents), a value < 0 is ^i for the refused name negs[i]. Ids exist
+// only for admitted names, so the per-line duplicate check is one stamp compare
+// (seen[id] == gen) and a line that did not Hit rolls back by truncating ents.
+//
+// pred is a key-order predictor: a log source emits the same keys in the same
+// order, so the verdict for the n-th discovery lookup of a line is usually the
+// one the n-th lookup of the previous line got, and comparing the key bytes with
+// that name replaces hashing the key. A wrong or stale guess only costs the
+// compare: the map is still the authority.
 type Discovery struct {
-	budget   int
-	perLine  int
-	reserved []string
-	catalog  map[string]struct{}
-	names    map[string]verdict
-	accepted int
-	rejected int // negative verdicts held in names, bounded by budget
-	lineN    int
-	added    []string          // names newly interned on the current line, for rollbackLine
-	spare    map[string]string // names rolled back, kept (at most budget) so re-interning allocates nothing
-	stats    DiscoveryStats
+	budget      int
+	perLine     int
+	reserved    []string
+	catalog     map[string]struct{}
+	catalogList []string // the curated names when there are at most maxLinearCatalog of them
+	names       map[string]int32
+	bloom       [4]uint64 // a set bit per key ever put in names; never cleared (a rollback leaves a false positive, which only costs the probe)
+	ents        []string  // interned names by id; len is the budget in use
+	negs        []string  // refused names held in names, bounded by budget
+	seen        []uint32  // per id: the line generation that last captured it
+	gen         uint32
+	lastID      int32
+	pred        []int32
+	pos         int
+	lineN       int
+	added       []string          // names newly interned on the current line, for rollbackLine
+	spare       map[string]string // names rolled back, kept (at most budget) so re-interning allocates nothing
+	stats       DiscoveryStats
 }
 
 // setDiscover validates and records the rule's discovery options.
@@ -110,11 +131,21 @@ func (r *Rule) NewDiscovery() *Discovery {
 		perLine:  MaxFields - len(r.catalog),
 		reserved: r.reserved,
 		catalog:  make(map[string]struct{}, len(r.catalog)),
-		names:    make(map[string]verdict, 2*r.budget),
+		names:    make(map[string]int32, 2*r.budget),
+		ents:     make([]string, 0, r.budget),
+		negs:     make([]string, 0, r.budget),
+		seen:     make([]uint32, r.budget),
+		pred:     make([]int32, 0, maxPredict),
 		spare:    make(map[string]string, r.budget),
 	}
 	for _, c := range r.catalog {
 		d.catalog[c.Name] = struct{}{}
+	}
+	if len(d.catalog) <= maxLinearCatalog {
+		d.catalogList = make([]string, 0, len(d.catalog))
+		for n := range d.catalog {
+			d.catalogList = append(d.catalogList, n)
+		}
 	}
 	d.stats.Budget = r.budget
 	return d
@@ -123,7 +154,7 @@ func (r *Rule) NewDiscovery() *Discovery {
 // Stats returns a snapshot of the counters.
 func (d *Discovery) Stats() DiscoveryStats {
 	s := d.stats
-	s.Names = d.accepted
+	s.Names = len(d.ents)
 	return s
 }
 
@@ -143,11 +174,14 @@ func (d *Discovery) RestoreCounters(s DiscoveryStats) {
 // incremented here.
 func (d *Discovery) release() {
 	d.lineN--
+	d.seen[d.lastID] = 0
 }
 
 // rollbackLine undoes a line that did not Hit: the names it interned are
 // forgotten and the counters return to s0. The negative cache is left alone;
-// it is bounded.
+// it is bounded. The interned names are the tail of ents (refused names take no
+// id), so forgetting them is a truncation; a predictor entry that still points
+// at one fails its name compare and falls back to the map.
 func (d *Discovery) rollbackLine(s0 DiscoveryStats) {
 	for _, n := range d.added {
 		delete(d.names, n)
@@ -155,19 +189,13 @@ func (d *Discovery) rollbackLine(s0 DiscoveryStats) {
 			d.spare[n] = n
 		}
 	}
-	d.accepted -= len(d.added)
+	d.ents = d.ents[:len(d.ents)-len(d.added)]
 	d.stats = s0
 }
 
 // Names returns the interned names (in no order); for diagnostics.
 func (d *Discovery) Names() []string {
-	out := make([]string, 0, d.accepted)
-	for _, v := range d.names {
-		if v.ok {
-			out = append(out, v.name)
-		}
-	}
-	return out
+	return append(make([]string, 0, len(d.ents)), d.ents...)
 }
 
 // ApplyDiscover is Apply plus discovery: keys the rule did not declare are
@@ -178,8 +206,12 @@ func (r *Rule) ApplyDiscover(msg []byte, out *Fields, d *Discovery) Result {
 	if d == nil || !r.discover {
 		return r.Apply(msg, out)
 	}
-	d.lineN = 0
+	d.lineN, d.pos = 0, 0
 	d.added = d.added[:0]
+	if d.gen++; d.gen == 0 { // wrapped: no stale stamp may equal the new generation
+		clear(d.seen)
+		d.gen = 1
+	}
 	s0 := d.stats
 	var res Result
 	switch r.kind {
@@ -201,43 +233,87 @@ func (r *Rule) ApplyDiscover(msg []byte, out *Fields, d *Discovery) Result {
 // The caller then reads the value (unescaping only now, so a rejected key costs
 // nothing) and calls out.addAuto. A dropped key is counted and the line goes on.
 func (d *Discovery) slot(key []byte, out *Fields) (string, bool) {
-	name, ok := d.admit(key)
+	id, ok := d.admit(key)
 	if !ok {
 		return "", false
 	}
-	for i := 0; i < out.N; i++ {
-		if out.F[i].Name == name { // the first value wins
-			return "", false
-		}
+	if d.seen[id] == d.gen { // the first value wins
+		return "", false
 	}
 	if d.lineN >= d.perLine || out.N >= MaxFields {
 		d.stats.LineCapped++ // not out.Over: that flag means the curated MaxFields cap
 		return "", false
 	}
+	d.seen[id] = d.gen
+	d.lastID = id
 	d.lineN++
-	return name, true
+	return d.ents[id], true
 }
 
-// admit returns the canonical name for key, or false. The map index converts
-// the key without allocating; only a first sight of a valid name allocates.
-func (d *Discovery) admit(key []byte) (string, bool) {
-	if v, hit := d.names[string(key)]; hit {
-		if !v.ok {
-			d.stats.Rejected++
-		}
-		return v.name, v.ok
+// keyBit maps a key to one of 256 filter bits from its length, first, middle and
+// last bytes: cheap, and enough to tell the keys of one source apart.
+func keyBit(key []byte) uint {
+	n := len(key)
+	if n == 0 {
+		return 0
 	}
-	if d.accepted >= d.budget {
+	return (uint(n)*131 + uint(key[0])*31 + uint(key[n>>1])*17 + uint(key[n-1])*7) & 255
+}
+
+// predict records v as the verdict the lookup at position pos got, for the next
+// line to try first.
+func (d *Discovery) predict(pos int, v int32) {
+	switch {
+	case pos < len(d.pred):
+		d.pred[pos] = v
+	case pos < maxPredict && pos == len(d.pred):
+		d.pred = append(d.pred, v)
+	}
+}
+
+// admit returns the id of the interned name for key, or false. The key-order
+// predictor is tried first (a length check and one memeq); the map index then
+// converts the key without allocating, and only a first sight of a valid name
+// allocates.
+func (d *Discovery) admit(key []byte) (int32, bool) {
+	pos := d.pos
+	d.pos++
+	if pos < len(d.pred) {
+		if p := d.pred[pos]; p >= 0 {
+			if int(p) < len(d.ents) && d.ents[p] == string(key) {
+				return p, true
+			}
+		} else if i := int(^p); i < len(d.negs) && d.negs[i] == string(key) {
+			d.stats.Rejected++
+			return 0, false
+		}
+	}
+	b := keyBit(key)
+	if d.bloom[b>>6]&(1<<(b&63)) != 0 { // a clear bit proves the key was never stored: skip the hash and the probe
+		if v, hit := d.names[string(key)]; hit {
+			d.predict(pos, v)
+			if v < 0 {
+				d.stats.Rejected++
+				return 0, false
+			}
+			return v, true
+		}
+	}
+	if len(d.ents) >= d.budget {
 		d.stats.OverBudget++
-		return "", false
+		return 0, false
 	}
 	if !d.allowed(key) {
 		d.stats.Rejected++
-		if d.rejected < d.budget { // a bounded negative cache; past it the check just reruns
-			d.rejected++
-			d.names[string(key)] = verdict{}
+		if len(d.negs) < d.budget { // a bounded negative cache; past it the check just reruns
+			s := string(key)
+			v := ^int32(len(d.negs))
+			d.negs = append(d.negs, s)
+			d.names[s] = v
+			d.bloom[b>>6] |= 1 << (b & 63)
+			d.predict(pos, v)
 		}
-		return "", false
+		return 0, false
 	}
 	var name string
 	if s, ok := d.spare[string(key)]; ok { // a name a rolled-back line interned: reuse its string
@@ -246,15 +322,20 @@ func (d *Discovery) admit(key []byte) (string, bool) {
 	} else {
 		name = string(key)
 	}
-	d.names[name] = verdict{name: name, ok: true}
-	d.accepted++
-	if d.accepted >= d.budget { // spare is only read while a slot is free: release its dead strings
+	id := int32(len(d.ents))
+	d.ents = append(d.ents, name)
+	d.names[name] = id
+	d.bloom[b>>6] |= 1 << (b & 63)
+	if len(d.ents) >= d.budget { // spare is only read while a slot is free: release its dead strings
 		clear(d.spare)
 	}
 	d.added = append(d.added, name)
-	return name, true
+	d.predict(pos, id)
+	return id, true
 }
 
+// allowed applies the name policy, cheapest test first: shape, reserved
+// prefixes, a collision with a curated name, then the secret-looking needles.
 func (d *Discovery) allowed(key []byte) bool {
 	if !validName(key) {
 		return false
@@ -264,7 +345,13 @@ func (d *Discovery) allowed(key []byte) bool {
 			return false
 		}
 	}
-	if _, curated := d.catalog[string(key)]; curated {
+	if d.catalogList != nil {
+		for _, n := range d.catalogList {
+			if len(n) == len(key) && n == string(key) {
+				return false
+			}
+		}
+	} else if _, curated := d.catalog[string(key)]; curated {
 		return false
 	}
 	return !secretLooking(key)
@@ -296,33 +383,49 @@ var secretNeedles = [...]string{
 	"sessionid", "session_id", "session-id", "bearer",
 }
 
-func secretLooking(key []byte) bool {
+// secretByFirst groups secretNeedles by their first letter, so one pass over a
+// key tries only the needles that can start at each position (a letter that
+// begins no needle costs one table load) instead of rescanning the key once
+// per needle.
+var secretByFirst = func() (t [26][]string) {
 	for _, n := range secretNeedles {
-		if containsFold(key, n) {
-			return true
+		t[n[0]-'a'] = append(t[n[0]-'a'], n)
+	}
+	return t
+}()
+
+// secretLooking reports whether key holds any secretNeedles entry, ignoring
+// ASCII case.
+func secretLooking(key []byte) bool {
+	for i, c := range key {
+		c |= 0x20 // folds A-Z onto a-z; a byte that is not a letter falls outside a-z or is skipped below
+		if c < 'a' || c > 'z' {
+			continue
+		}
+		for _, n := range secretByFirst[c-'a'] {
+			if hasPrefixFold(key[i:], n) {
+				return true
+			}
 		}
 	}
 	return false
 }
 
-// containsFold reports whether key holds the lower-case needle, ignoring ASCII case.
-func containsFold(key []byte, needle string) bool {
-	for i := 0; i+len(needle) <= len(key); i++ {
-		j := 0
-		for ; j < len(needle); j++ {
-			c := key[i+j]
-			if c >= 'A' && c <= 'Z' {
-				c += 'a' - 'A'
-			}
-			if c != needle[j] {
-				break
-			}
+// hasPrefixFold reports whether b starts with the lower-case needle, ignoring ASCII case.
+func hasPrefixFold(b []byte, needle string) bool {
+	if len(b) < len(needle) {
+		return false
+	}
+	for j := 0; j < len(needle); j++ {
+		c := b[j]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
 		}
-		if j == len(needle) {
-			return true
+		if c != needle[j] {
+			return false
 		}
 	}
-	return false
+	return true
 }
 
 // inferLiteral classifies a validated JSON literal token: InfNone for null.
