@@ -103,6 +103,9 @@ func TestDiscoverDifferentialCuratedMatchesApply(t *testing.T) {
 			if resA == Hit && resD != Hit {
 				t.Errorf("%s line %d: Hit degraded to %v with discovery: %q", kind, i, resD, line)
 			}
+			if kind == "kv" && (resA == Miss) != (resD == Miss) {
+				t.Errorf("kv line %d: Apply %v but ApplyDiscover %v: %q", i, resA, resD, line)
+			}
 			if got, want := discCurated(&fd), discCurated(&fa); !reflect.DeepEqual(got, want) {
 				t.Errorf("%s line %d: curated differ\n discover: %v\n apply:    %v\n line: %q", kind, i, got, want, line)
 			}
@@ -217,8 +220,8 @@ func TestDiscoverCuratedSurviveLineCap(t *testing.T) {
 	if cur["severity"] != "info" || cur["log.message"] != "m" || cur["status"] != "200" {
 		t.Errorf("curated captures lost: %v", cur)
 	}
-	if !f.Over {
-		t.Errorf("Over not set")
+	if f.Over {
+		t.Errorf("Over set by the discovery cap: it means the curated MaxFields cap")
 	}
 	if d.Stats().LineCapped == 0 {
 		t.Errorf("LineCapped not counted")
@@ -414,6 +417,9 @@ func TestDiscoverCompileRules(t *testing.T) {
 		{"dissect cannot discover", Spec{Program: "p", Kind: "dissect", Patterns: []string{`%{module} Invoked with %{rest}`}, Discover: &DiscoverSpec{}}, true, "cannot discover"},
 		{"hand cannot discover", Spec{Program: "p", Kind: "hand", Hand: "x", Discover: &DiscoverSpec{}}, true, "cannot discover"},
 		{"negative budget", Spec{Program: "p", Kind: "json", Keys: discKeys(), Discover: &DiscoverSpec{Budget: -1}}, true, "must not be negative"},
+		{"budget above the cap", Spec{Program: "p", Kind: "json", Keys: discKeys(), Discover: &DiscoverSpec{Budget: MaxDiscoverBudget + 1}}, true, "exceeds the maximum"},
+		{"huge budget", Spec{Program: "p", Kind: "json", Keys: discKeys(), Discover: &DiscoverSpec{Budget: int(^uint(0) >> 1)}}, true, "exceeds the maximum"},
+		{"budget at the cap compiles", Spec{Program: "p", Kind: "json", Keys: discKeys(), Discover: &DiscoverSpec{Budget: MaxDiscoverBudget}}, false, ""},
 		{"json no keys with discover compiles", Spec{Program: "p", Kind: "json", Discover: &DiscoverSpec{}}, false, ""},
 		{"json no keys no discover errors", Spec{Program: "p", Kind: "json"}, true, ""},
 	}
@@ -477,5 +483,130 @@ func TestDiscoverResetAndRollback(t *testing.T) {
 	}
 	if f.N != 0 || f.Auto != 0 {
 		t.Errorf("Miss left N=%d Auto=%b", f.N, f.Auto)
+	}
+}
+
+// TestDiscoverKVHitMeaning pins that discovery does not change what a kv Hit is.
+func TestDiscoverKVHitMeaning(t *testing.T) {
+	t.Run("curated rule misses on discovered keys alone", func(t *testing.T) {
+		r := discRule(t, "kv", 0)
+		d := r.NewDiscovery()
+		var f Fields
+		f.Reset()
+		if res := r.ApplyDiscover([]byte(`conn closed port=22`), &f, d); res != Miss {
+			t.Fatalf("result %v want Miss", res)
+		}
+		if f.N != 0 || f.Auto != 0 {
+			t.Errorf("Miss left N=%d Auto=%b", f.N, f.Auto)
+		}
+	})
+	t.Run("discover-only rule hits on any scalar", func(t *testing.T) {
+		s, err := Compile([]Spec{{Program: "app", Kind: "kv", Discover: &DiscoverSpec{}}}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := s.Lookup([]byte("app"))
+		d := r.NewDiscovery()
+		var f Fields
+		f.Reset()
+		if res := r.ApplyDiscover([]byte(`conn closed port=22`), &f, d); res != Hit {
+			t.Fatalf("result %v want Hit", res)
+		}
+		if got, _ := f.Get("port"); string(got) != "22" {
+			t.Errorf("port = %q want 22", got)
+		}
+		f.Reset()
+		if res := r.ApplyDiscover([]byte(`no pairs here`), &f, d); res != Miss {
+			t.Errorf("pairless line result %v want Miss", res)
+		}
+	})
+}
+
+// TestDiscoverBadEscapeKeepsLaterValue pins that a discovered value with a bad
+// escape gives its slot back, so the first VALID value of the key wins.
+func TestDiscoverBadEscapeKeepsLaterValue(t *testing.T) {
+	r := discRule(t, "json", 0)
+	d := r.NewDiscovery()
+	var f Fields
+	f.Reset()
+	if res := r.ApplyDiscover([]byte(`{"u":"\q","u":"ok","level":"info"}`), &f, d); res != Hit {
+		t.Fatalf("result %v want Hit", res)
+	}
+	if got, _ := f.Get("u"); string(got) != "ok" {
+		t.Errorf("u = %q want ok", got)
+	}
+	if got := d.Stats().Rejected; got != 1 {
+		t.Errorf("Rejected %d want 1", got)
+	}
+	if d.lineN != 1 {
+		t.Errorf("lineN %d want 1: the bad value kept its slot", d.lineN)
+	}
+}
+
+// TestDiscoverNonHitLeavesNoTrace pins that a Fail or Miss line interns nothing
+// and leaves the counters as they were.
+func TestDiscoverNonHitLeavesNoTrace(t *testing.T) {
+	t.Run("json fail", func(t *testing.T) {
+		r := discRule(t, "json", 0)
+		d := r.NewDiscovery()
+		var f Fields
+		f.Reset()
+		if res := r.ApplyDiscover([]byte(`{"1bad":1,"warm":1,"level":"info"}`), &f, d); res != Hit {
+			t.Fatalf("setup result %v want Hit", res)
+		}
+		before := d.Stats()
+		f.Reset()
+		if res := r.ApplyDiscover([]byte(`{"a":1,"b":2,"c`), &f, d); res != Fail {
+			t.Fatalf("result %v want Fail", res)
+		}
+		if got := d.Stats(); got != before {
+			t.Errorf("Stats %+v want %+v", got, before)
+		}
+		f.Reset()
+		if res := r.ApplyDiscover([]byte(`{"a":1,"b":2}`), &f, d); res != Hit {
+			t.Fatalf("good line result %v want Hit", res)
+		}
+		if got := d.Stats().Names; got != before.Names+2 {
+			t.Errorf("Names %d want %d", got, before.Names+2)
+		}
+	})
+	t.Run("kv miss", func(t *testing.T) {
+		r := discRule(t, "kv", 0)
+		d := r.NewDiscovery()
+		var f Fields
+		f.Reset()
+		if res := r.ApplyDiscover([]byte(`conn closed port=22 pass=x`), &f, d); res != Miss {
+			t.Fatalf("result %v want Miss", res)
+		}
+		if got := d.Stats(); got.Names != 0 || got.Rejected != 0 {
+			t.Errorf("Miss left Names=%d Rejected=%d", got.Names, got.Rejected)
+		}
+		if n := d.Names(); len(n) != 0 {
+			t.Errorf("Miss interned %v", n)
+		}
+	})
+}
+
+// TestDiscoverRestoreCounters pins that RestoreCounters resets the counters and
+// leaves interned names (and the Names gauge) alone.
+func TestDiscoverRestoreCounters(t *testing.T) {
+	r := discRule(t, "json", 2)
+	d := r.NewDiscovery()
+	var f Fields
+	f.Reset()
+	s0 := d.Stats()
+	r.ApplyDiscover([]byte(`{"k1":1,"1bad":1,"k2":2,"k3":3}`), &f, d)
+	s := d.Stats()
+	if s.Rejected != 1 || s.OverBudget != 1 || s.Names != 2 {
+		t.Fatalf("setup Stats %+v want Rejected 1, OverBudget 1, Names 2", s)
+	}
+	s0.Names = 99 // a gauge: ignored
+	d.RestoreCounters(s0)
+	got := d.Stats()
+	if got.Rejected != 0 || got.OverBudget != 0 || got.LineCapped != 0 {
+		t.Errorf("counters not restored: %+v", got)
+	}
+	if got.Names != 2 || len(d.Names()) != 2 {
+		t.Errorf("interned names changed: Names=%d %v", got.Names, d.Names())
 	}
 }

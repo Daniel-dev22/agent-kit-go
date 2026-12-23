@@ -79,6 +79,8 @@ func parseJSON(line []byte, ks *keySet, maxDepth int, out *Fields, disc *Discove
 					}
 					if uok {
 						out.addAuto(dn, v, InfString)
+					} else {
+						disc.release() // the slot goes back: a later valid value of this key may take it
 					}
 				}
 			}

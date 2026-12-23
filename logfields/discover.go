@@ -19,13 +19,18 @@ import "fmt"
 // DefaultDiscoverBudget is the number of distinct names one rule may intern.
 const DefaultDiscoverBudget = 64
 
+// MaxDiscoverBudget is the largest budget a rule may ask for; it bounds the
+// verdict map NewDiscovery pre-sizes.
+const MaxDiscoverBudget = 1024
+
 // maxDiscoverName bounds a discovered name; it mirrors the ingest registry.
 const maxDiscoverName = 64
 
 // DiscoverSpec opts a json or kv rule into discovery.
 type DiscoverSpec struct {
 	// Budget caps the distinct names the rule interns. 0 means
-	// DefaultDiscoverBudget; a negative value is a compile error.
+	// DefaultDiscoverBudget; a negative value or one above MaxDiscoverBudget is
+	// a compile error.
 	Budget int
 }
 
@@ -65,6 +70,7 @@ type Discovery struct {
 	accepted int
 	rejected int // negative verdicts held in names, bounded by budget
 	lineN    int
+	added    []string // names newly interned on the current line, for rollbackLine
 	stats    DiscoveryStats
 }
 
@@ -79,6 +85,9 @@ func (r *Rule) setDiscover(sp *Spec, opt *Options) error {
 	b := sp.Discover.Budget
 	if b < 0 {
 		return fmt.Errorf("discover budget %d must not be negative", b)
+	}
+	if b > MaxDiscoverBudget {
+		return fmt.Errorf("discover budget %d exceeds the maximum %d", b, MaxDiscoverBudget)
 	}
 	if b == 0 {
 		b = DefaultDiscoverBudget
@@ -100,7 +109,7 @@ func (r *Rule) NewDiscovery() *Discovery {
 		perLine:  MaxFields - len(r.catalog),
 		reserved: r.reserved,
 		catalog:  make(map[string]struct{}, len(r.catalog)),
-		names:    make(map[string]verdict, r.budget*2),
+		names:    make(map[string]verdict, 2*r.budget),
 	}
 	for _, c := range r.catalog {
 		d.catalog[c.Name] = struct{}{}
@@ -116,6 +125,33 @@ func (d *Discovery) Stats() DiscoveryStats {
 	return s
 }
 
+// RestoreCounters sets OverBudget, Rejected and LineCapped back to s (a
+// snapshot taken earlier from Stats). Names is a gauge derived from the interned
+// set and is ignored, so interned names stay interned.
+func (d *Discovery) RestoreCounters(s DiscoveryStats) {
+	d.stats.OverBudget = s.OverBudget
+	d.stats.Rejected = s.Rejected
+	d.stats.LineCapped = s.LineCapped
+}
+
+// release gives back the slot taken by a key whose value then proved unreadable
+// (a bad escape): the line may still capture a later, valid value of that key.
+func (d *Discovery) release() {
+	d.lineN--
+	d.stats.Rejected++
+}
+
+// rollbackLine undoes a line that did not Hit: the names it interned are
+// forgotten and the counters return to s0. The negative cache is left alone;
+// it is bounded.
+func (d *Discovery) rollbackLine(s0 DiscoveryStats) {
+	for _, n := range d.added {
+		delete(d.names, n)
+	}
+	d.accepted -= len(d.added)
+	d.stats = s0
+}
+
 // Names returns the interned names (in no order); for diagnostics.
 func (d *Discovery) Names() []string {
 	out := make([]string, 0, d.accepted)
@@ -129,19 +165,28 @@ func (d *Discovery) Names() []string {
 
 // ApplyDiscover is Apply plus discovery: keys the rule did not declare are
 // captured under their own name after the curated ones. With a nil d, or a rule
-// that does not discover, it is exactly Apply.
+// that does not discover, it is exactly Apply. A line that does not Hit leaves
+// no trace in d: its interned names and counters are rolled back.
 func (r *Rule) ApplyDiscover(msg []byte, out *Fields, d *Discovery) Result {
 	if d == nil || !r.discover {
 		return r.Apply(msg, out)
 	}
 	d.lineN = 0
+	d.added = d.added[:0]
+	s0 := d.stats
+	var res Result
 	switch r.kind {
 	case KindJSON:
-		return parseJSON(msg, &r.ks, r.maxDepth, out, d)
+		res = parseJSON(msg, &r.ks, r.maxDepth, out, d)
 	case KindKV:
-		return parseKV(msg, &r.ks, r.maxDepth, out, d)
+		res = parseKV(msg, &r.ks, r.maxDepth, out, d)
+	default:
+		return r.Apply(msg, out)
 	}
-	return r.Apply(msg, out)
+	if res != Hit {
+		d.rollbackLine(s0)
+	}
+	return res
 }
 
 // slot decides whether the value of key is captured: it returns the canonical
@@ -159,8 +204,7 @@ func (d *Discovery) slot(key []byte, out *Fields) (string, bool) {
 		}
 	}
 	if d.lineN >= d.perLine || out.N >= MaxFields {
-		out.Over = true
-		d.stats.LineCapped++
+		d.stats.LineCapped++ // not out.Over: that flag means the curated MaxFields cap
 		return "", false
 	}
 	d.lineN++
@@ -191,6 +235,7 @@ func (d *Discovery) admit(key []byte) (string, bool) {
 	name := string(key)
 	d.names[name] = verdict{name: name, ok: true}
 	d.accepted++
+	d.added = append(d.added, name)
 	return name, true
 }
 
