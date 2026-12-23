@@ -19,7 +19,7 @@ const DefaultMaxDepth = 32
 //
 // Miss: the first non-space byte is not '{' (one byte read, the hot reject).
 // Fail: malformed JSON. Hit: a well-formed object; Fields may be empty.
-func parseJSON(line []byte, ks *keySet, maxDepth int, out *Fields) Result {
+func parseJSON(line []byte, ks *keySet, maxDepth int, out *Fields, disc *Discovery) Result {
 	i := skipWS(line, 0)
 	if i >= len(line) || line[i] != '{' {
 		return Miss
@@ -71,6 +71,17 @@ func parseJSON(line []byte, ks *keySet, maxDepth int, out *Fields) Result {
 				}
 				out.addKey(idx, name, v)
 			}
+			if !want && disc != nil && !kesc {
+				if dn, ok := disc.slot(line[kstart:kend], out); ok {
+					v, uok := line[vs:ve], true
+					if vesc { // skipped strings are not validated: a bad escape drops this value only
+						v, uok = out.unescape(v)
+					}
+					if uok {
+						out.addAuto(dn, v, InfString)
+					}
+				}
+			}
 			i = ve + 1
 		case '{', '[':
 			j, ok := skipNested(line, i, maxDepth)
@@ -85,6 +96,12 @@ func parseJSON(line []byte, ks *keySet, maxDepth int, out *Fields) Result {
 			}
 			if want {
 				out.addKey(idx, name, line[i:j])
+			} else if disc != nil && !kesc {
+				if k := inferLiteral(line[i:j]); k != InfNone { // null is not a value
+					if dn, ok := disc.slot(line[kstart:kend], out); ok {
+						out.addAuto(dn, line[i:j], k)
+					}
+				}
 			}
 			i = j
 		}

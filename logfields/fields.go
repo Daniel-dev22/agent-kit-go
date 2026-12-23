@@ -62,8 +62,13 @@ type Fields struct {
 	F     [MaxFields]Field
 	Over  bool // more than MaxFields distinct keys matched; the surplus was dropped
 	Trunc bool // a kv tail was cut mid-value; earlier captures are kept
-	seen  uint32
-	buf   []byte
+	// Auto has bit i set when F[i] was discovered (ApplyDiscover) rather than
+	// curated; Inf[i] is then the kind it was read as. Both are meaningless for
+	// a clear bit, and Reset clears only Auto.
+	Auto uint16
+	Inf  [MaxFields]Inferred
+	seen uint32
+	buf  []byte
 }
 
 // Reset prepares f for the next line. Slices from the previous line become
@@ -72,6 +77,7 @@ func (f *Fields) Reset() {
 	f.N = 0
 	f.Over = false
 	f.Trunc = false
+	f.Auto = 0
 	f.seen = 0
 	if cap(f.buf) > maxScratch {
 		f.buf = nil
@@ -116,17 +122,39 @@ func (f *Fields) addKey(i uint8, name string, v []byte) {
 	f.add(name, v)
 }
 
+// addAuto captures a discovered value: first value wins is the caller's job
+// (Discovery scans the captured names), and the kind is kept beside the slot.
+func (f *Fields) addAuto(name string, v []byte, k Inferred) {
+	i := f.N
+	f.add(name, v)
+	if f.N > i {
+		f.Auto |= 1 << uint(i)
+		f.Inf[i] = k
+	}
+}
+
+// Inferred reports how F[i] was read: InfNone for a curated field.
+func (f *Fields) Inferred(i int) Inferred {
+	if i < 0 || i >= f.N || f.Auto&(1<<uint(i)) == 0 {
+		return InfNone
+	}
+	return f.Inf[i]
+}
+
 // mark and restore roll f back to its state on entry to a parser, so a Miss or
-// Fail leaves nothing behind (N, Over, Trunc and the seen bits).
+// Fail leaves nothing behind (N, Over, Trunc, Auto and the seen bits).
 type mark struct {
 	n           int
 	over, trunc bool
+	auto        uint16
 	seen        uint32
 }
 
-func (f *Fields) mark() mark { return mark{f.N, f.Over, f.Trunc, f.seen} }
+func (f *Fields) mark() mark { return mark{f.N, f.Over, f.Trunc, f.Auto, f.seen} }
 
-func (f *Fields) restore(m mark) { f.N, f.Over, f.Trunc, f.seen = m.n, m.over, m.trunc, m.seen }
+func (f *Fields) restore(m mark) {
+	f.N, f.Over, f.Trunc, f.Auto, f.seen = m.n, m.over, m.trunc, m.auto, m.seen
+}
 
 // Map renders the captures as strings; for tests and diagnostics only.
 func (f *Fields) Map() map[string]string {

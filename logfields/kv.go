@@ -19,7 +19,11 @@ import "bytes"
 // (long lines are cut): earlier captures are kept and Fields.Trunc is set.
 // Hit when at least one wanted key was captured, else Miss; kv never returns
 // Fail, because free text is a normal body and not a parse error.
-func parseKV(msg []byte, ks *keySet, maxDepth int, out *Fields) Result {
+//
+// With a non-nil disc, keys the rule did not declare are captured as well when
+// their value is a scalar (a quoted string or a bare token); bracketed values
+// are never discovered.
+func parseKV(msg []byte, ks *keySet, maxDepth int, out *Fields, disc *Discovery) Result {
 	m := out.mark()
 	i := 0
 	for i < len(msg) {
@@ -58,6 +62,10 @@ func parseKV(msg []byte, ks *keySet, maxDepth int, out *Fields) Result {
 		if i >= len(msg) { // "k=" at end of line: empty value
 			if want {
 				out.addKey(idx, name, msg[i:i])
+			} else if disc != nil {
+				if dn, ok := disc.slot(key, out); ok {
+					out.addAuto(dn, msg[i:i], InfString)
+				}
 			}
 			break
 		}
@@ -78,6 +86,17 @@ func parseKV(msg []byte, ks *keySet, maxDepth int, out *Fields) Result {
 					}
 				}
 				out.addKey(idx, name, v)
+			} else if disc != nil {
+				if dn, ok := disc.slot(key, out); ok {
+					v := msg[i+1 : e]
+					if esc {
+						var uok bool
+						if v, uok = out.unescape(v); !uok {
+							v = msg[i+1 : e]
+						}
+					}
+					out.addAuto(dn, v, InfString) // a quoted value is text, whatever it looks like
+				}
 			}
 			i = e + 1
 		case '[', '{':
@@ -98,6 +117,10 @@ func parseKV(msg []byte, ks *keySet, maxDepth int, out *Fields) Result {
 			}
 			if want {
 				out.addKey(idx, name, msg[i:j])
+			} else if disc != nil {
+				if dn, ok := disc.slot(key, out); ok {
+					out.addAuto(dn, msg[i:j], inferKV(msg[i:j]))
+				}
 			}
 			i = j
 		}
