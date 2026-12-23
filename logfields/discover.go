@@ -138,9 +138,11 @@ func (d *Discovery) RestoreCounters(s DiscoveryStats) {
 
 // release gives back the slot taken by a key whose value then proved unreadable
 // (a bad escape): the line may still capture a later, valid value of that key.
+// The name itself is a valid name, so it stays interned, bounded by the budget,
+// and counts in Names; Rejected is reserved for the name policy, so it is not
+// incremented here.
 func (d *Discovery) release() {
 	d.lineN--
-	d.stats.Rejected++
 }
 
 // rollbackLine undoes a line that did not Hit: the names it interned are
@@ -246,6 +248,9 @@ func (d *Discovery) admit(key []byte) (string, bool) {
 	}
 	d.names[name] = verdict{name: name, ok: true}
 	d.accepted++
+	if d.accepted >= d.budget { // spare is only read while a slot is free: release its dead strings
+		clear(d.spare)
+	}
 	d.added = append(d.added, name)
 	return name, true
 }

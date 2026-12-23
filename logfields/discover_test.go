@@ -565,11 +565,64 @@ func TestDiscoverBadEscapeKeepsLaterValue(t *testing.T) {
 	if got, _ := f.Get("u"); string(got) != "ok" {
 		t.Errorf("u = %q want ok", got)
 	}
-	if got := d.Stats().Rejected; got != 1 {
-		t.Errorf("Rejected %d want 1", got)
+	if got := d.Stats().Rejected; got != 0 {
+		t.Errorf("Rejected %d want 0: a bad escape is not a name-policy drop", got)
 	}
 	if d.lineN != 1 {
 		t.Errorf("lineN %d want 1: the bad value kept its slot", d.lineN)
+	}
+}
+
+// TestDiscoverBadEscapeInternsName pins that a bad-escape value leaves Rejected
+// unchanged while its valid name stays interned and counted in Names.
+func TestDiscoverBadEscapeInternsName(t *testing.T) {
+	r := discRule(t, "json", 0)
+	d := r.NewDiscovery()
+	var f Fields
+	f.Reset()
+	if res := r.ApplyDiscover([]byte(`{"u":"\q","level":"info"}`), &f, d); res != Hit {
+		t.Fatalf("result %v want Hit", res)
+	}
+	if got := d.Stats(); got.Rejected != 0 || got.Names != 1 {
+		t.Errorf("Stats %+v want Rejected 0, Names 1", got)
+	}
+	if n := d.Names(); len(n) != 1 || n[0] != "u" {
+		t.Errorf("Names() = %v want [u]", n)
+	}
+}
+
+// TestDiscoverSpareClearedWhenBudgetFull pins that once accepted reaches the
+// budget, spare entries left by a rolled-back line are released.
+func TestDiscoverSpareClearedWhenBudgetFull(t *testing.T) {
+	r := discRule(t, "json", 2)
+	d := r.NewDiscovery()
+	var f Fields
+	f.Reset()
+	// a and b intern, then the line Fails and both roll back into spare.
+	if res := r.ApplyDiscover([]byte(`{"a":1,"b":2,"c`), &f, d); res != Fail {
+		t.Fatalf("setup result %v want Fail", res)
+	}
+	if len(d.spare) != 2 {
+		t.Fatalf("setup spare len %d want 2", len(d.spare))
+	}
+	// b is re-interned from spare, leaving a unconsumed; accepted is 1 < budget.
+	f.Reset()
+	if res := r.ApplyDiscover([]byte(`{"b":2}`), &f, d); res != Hit {
+		t.Fatalf("result %v want Hit", res)
+	}
+	if len(d.spare) != 1 {
+		t.Fatalf("spare len %d want 1 while a slot is free", len(d.spare))
+	}
+	// c fills the budget: the unconsumed spare entry for a is released.
+	f.Reset()
+	if res := r.ApplyDiscover([]byte(`{"c":3}`), &f, d); res != Hit {
+		t.Fatalf("result %v want Hit", res)
+	}
+	if got := d.Stats().Names; got != 2 {
+		t.Fatalf("Names %d want 2", got)
+	}
+	if len(d.spare) != 0 {
+		t.Errorf("spare len %d want 0 once accepted reached the budget", len(d.spare))
 	}
 }
 
