@@ -358,6 +358,8 @@ func TestDiscoverZeroAllocs(t *testing.T) {
 		var b strings.Builder
 		if !kv {
 			b.WriteString("{")
+		} else {
+			b.WriteString("status=200 ") // a curated key, so the line Hits and keeps its interned names
 		}
 		for i := 0; i < n; i++ {
 			if kv {
@@ -402,6 +404,34 @@ func TestDiscoverZeroAllocs(t *testing.T) {
 				t.Errorf("allocs per line %v want 0", allocs)
 			}
 		})
+	}
+}
+
+// TestDiscoverRecurringMissLineAllocatesNothing pins that a kv line with no
+// curated key (a Miss, rolled back every time) re-interns from the spare cache
+// without allocating, and leaves nothing interned.
+func TestDiscoverRecurringMissLineAllocatesNothing(t *testing.T) {
+	r := discRule(t, "kv", 0)
+	d := r.NewDiscovery()
+	var b strings.Builder
+	for i := 0; i < 13; i++ {
+		fmt.Fprintf(&b, "m%02d=1 ", i)
+	}
+	msg := []byte(b.String())
+	var f Fields
+	f.Reset()
+	if res := r.ApplyDiscover(msg, &f, d); res != Miss {
+		t.Fatalf("result %v want Miss", res)
+	}
+	allocs := testing.AllocsPerRun(200, func() {
+		f.Reset()
+		r.ApplyDiscover(msg, &f, d)
+	})
+	if allocs != 0 {
+		t.Errorf("allocs per line %v want 0", allocs)
+	}
+	if got := d.Stats().Names; got != 0 {
+		t.Errorf("Names %d want 0", got)
 	}
 }
 

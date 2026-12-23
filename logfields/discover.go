@@ -70,7 +70,8 @@ type Discovery struct {
 	accepted int
 	rejected int // negative verdicts held in names, bounded by budget
 	lineN    int
-	added    []string // names newly interned on the current line, for rollbackLine
+	added    []string          // names newly interned on the current line, for rollbackLine
+	spare    map[string]string // names rolled back, kept (at most budget) so re-interning allocates nothing
 	stats    DiscoveryStats
 }
 
@@ -110,6 +111,7 @@ func (r *Rule) NewDiscovery() *Discovery {
 		reserved: r.reserved,
 		catalog:  make(map[string]struct{}, len(r.catalog)),
 		names:    make(map[string]verdict, 2*r.budget),
+		spare:    make(map[string]string, r.budget),
 	}
 	for _, c := range r.catalog {
 		d.catalog[c.Name] = struct{}{}
@@ -147,6 +149,9 @@ func (d *Discovery) release() {
 func (d *Discovery) rollbackLine(s0 DiscoveryStats) {
 	for _, n := range d.added {
 		delete(d.names, n)
+		if len(d.spare) < d.budget { // keep the string so a recurring Miss line re-interns without allocating
+			d.spare[n] = n
+		}
 	}
 	d.accepted -= len(d.added)
 	d.stats = s0
@@ -232,7 +237,13 @@ func (d *Discovery) admit(key []byte) (string, bool) {
 		}
 		return "", false
 	}
-	name := string(key)
+	var name string
+	if s, ok := d.spare[string(key)]; ok { // a name a rolled-back line interned: reuse its string
+		name = s
+		delete(d.spare, s)
+	} else {
+		name = string(key)
+	}
 	d.names[name] = verdict{name: name, ok: true}
 	d.accepted++
 	d.added = append(d.added, name)
