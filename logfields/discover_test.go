@@ -298,7 +298,7 @@ func TestDiscoverNamePolicyRejections(t *testing.T) {
 
 	// An escaped key is never discovered, whatever it unescapes to.
 	f.Reset()
-	r.ApplyDiscover([]byte(`{"abc":1,"level":"info"}`), &f, d)
+	r.ApplyDiscover([]byte(`{"a\/c":1,"level":"info"}`), &f, d)
 	if _, ok := f.Get("abc"); ok {
 		t.Errorf("escaped key was discovered")
 	}
