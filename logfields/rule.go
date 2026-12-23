@@ -84,12 +84,20 @@ type Spec struct {
 	Hand      string   // hand: registered parser name
 	MaxDepth  int      // json/kv nesting bound; 0 means DefaultMaxDepth
 	Out       []Out    // dissect and hand: declared fields (derived for json/kv)
+
+	// Discover opts a json or kv rule into field discovery (see Discovery);
+	// nil leaves the rule exactly as it was. With Discover set Keys may be empty.
+	Discover *DiscoverSpec
 }
 
 // Options extends compilation. Hand adds parsers; a name that collides with a
 // built-in is an error, never a silent replacement.
 type Options struct {
 	Hand map[string]HandFunc
+
+	// Reserved are name prefixes a discovered key may never take (the caller's
+	// envelope namespaces). Curated names are the spec author's business.
+	Reserved []string
 }
 
 // Rule is one compiled rule. It is immutable and safe for concurrent use; the
@@ -103,6 +111,9 @@ type Rule struct {
 	dis      []*dissect
 	chain    bool
 	hand     func([]byte, *Fields) Result
+	discover bool
+	budget   int
+	reserved []string
 }
 
 // OutDecl is a compiled catalogue entry.
@@ -168,9 +179,9 @@ func (s *Set) Len() int { return len(s.m) }
 func (r *Rule) Apply(msg []byte, out *Fields) Result {
 	switch r.kind {
 	case KindJSON:
-		return parseJSON(msg, &r.ks, r.maxDepth, out)
+		return parseJSON(msg, &r.ks, r.maxDepth, out, nil)
 	case KindKV:
-		return parseKV(msg, &r.ks, r.maxDepth, out)
+		return parseKV(msg, &r.ks, r.maxDepth, out, nil)
 	case KindDissect:
 		for _, d := range r.dis {
 			rest, ok := d.match(msg, r.chain, out)
@@ -178,7 +189,7 @@ func (r *Rule) Apply(msg []byte, out *Fields) Result {
 				continue
 			}
 			if r.chain {
-				parseKV(rest, &r.ks, r.maxDepth, out)
+				parseKV(rest, &r.ks, r.maxDepth, out, nil)
 			}
 			return Hit
 		}
@@ -191,6 +202,9 @@ func (r *Rule) Apply(msg []byte, out *Fields) Result {
 
 func compileRule(sp *Spec, opt *Options) (*Rule, error) {
 	r := &Rule{program: sp.Program, maxDepth: sp.MaxDepth}
+	if err := r.setDiscover(sp, opt); err != nil {
+		return nil, err
+	}
 	if r.maxDepth == 0 {
 		r.maxDepth = DefaultMaxDepth
 	}
@@ -211,7 +225,9 @@ func compileRule(sp *Spec, opt *Options) (*Rule, error) {
 			r.kind = KindKV
 		}
 		if len(sp.Keys) == 0 {
-			return nil, fmt.Errorf("%s rule needs keys", sp.Kind)
+			if sp.Discover == nil { // a discovering rule may declare no curated keys
+				return nil, fmt.Errorf("%s rule needs keys", sp.Kind)
+			}
 		}
 		if err := noStray(sp, sp.Kind, true, false, false, false); err != nil {
 			return nil, err

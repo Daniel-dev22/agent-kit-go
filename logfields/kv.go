@@ -19,8 +19,16 @@ import "bytes"
 // (long lines are cut): earlier captures are kept and Fields.Trunc is set.
 // Hit when at least one wanted key was captured, else Miss; kv never returns
 // Fail, because free text is a normal body and not a parse error.
-func parseKV(msg []byte, ks *keySet, maxDepth int, out *Fields) Result {
+//
+// With a non-nil disc, keys the rule did not declare are captured as well when
+// their value is a scalar (a quoted string or a bare token); bracketed values
+// are never discovered. Discovery does not change what a Hit is: a rule with
+// curated keys hits only when a curated key was captured, and a Miss line drops
+// its discovered captures like any other Miss capture. A discover-only rule (no
+// curated keys) hits on any capture.
+func parseKV(msg []byte, ks *keySet, maxDepth int, out *Fields, disc *Discovery) Result {
 	m := out.mark()
+	gotCurated := false
 	i := 0
 	for i < len(msg) {
 		for i < len(msg) && msg[i] == ' ' {
@@ -57,7 +65,12 @@ func parseKV(msg []byte, ks *keySet, maxDepth int, out *Fields) Result {
 		name, idx, want := ks.lookup(key)
 		if i >= len(msg) { // "k=" at end of line: empty value
 			if want {
+				gotCurated = true
 				out.addKey(idx, name, msg[i:i])
+			} else if disc != nil {
+				if dn, ok := disc.slot(key, out); ok {
+					out.addAuto(dn, msg[i:i], InfString)
+				}
 			}
 			break
 		}
@@ -70,6 +83,7 @@ func parseKV(msg []byte, ks *keySet, maxDepth int, out *Fields) Result {
 				continue
 			}
 			if want {
+				gotCurated = true
 				v := msg[i+1 : e]
 				if esc {
 					var uok bool
@@ -78,6 +92,17 @@ func parseKV(msg []byte, ks *keySet, maxDepth int, out *Fields) Result {
 					}
 				}
 				out.addKey(idx, name, v)
+			} else if disc != nil {
+				if dn, ok := disc.slot(key, out); ok {
+					v := msg[i+1 : e]
+					if esc {
+						var uok bool
+						if v, uok = out.unescape(v); !uok {
+							v = msg[i+1 : e]
+						}
+					}
+					out.addAuto(dn, v, InfString) // a quoted value is text, whatever it looks like
+				}
 			}
 			i = e + 1
 		case '[', '{':
@@ -88,6 +113,7 @@ func parseKV(msg []byte, ks *keySet, maxDepth int, out *Fields) Result {
 				continue
 			}
 			if want {
+				gotCurated = true
 				out.addKey(idx, name, msg[i:j])
 			}
 			i = j
@@ -97,12 +123,21 @@ func parseKV(msg []byte, ks *keySet, maxDepth int, out *Fields) Result {
 				j++
 			}
 			if want {
+				gotCurated = true
 				out.addKey(idx, name, msg[i:j])
+			} else if disc != nil {
+				if dn, ok := disc.slot(key, out); ok {
+					out.addAuto(dn, msg[i:j], inferKV(msg[i:j]))
+				}
 			}
 			i = j
 		}
 	}
-	if out.N > m.n {
+	hit := out.N > m.n
+	if disc != nil && len(ks.keys) > 0 { // a curated rule hits on a curated key, never on discovered ones alone
+		hit = gotCurated
+	}
+	if hit {
 		return Hit
 	}
 	out.restore(m)
