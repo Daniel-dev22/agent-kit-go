@@ -58,8 +58,10 @@ func (t *Tailer) headOf(line []byte) ([]byte, bool) {
 // frameRecords classifies the complete lines in buf (buf[0] is at file offset base), emitting every CLOSED record, and
 // returns consumed (the cursor: the open record's header, or the end of the last complete line when none is open) and
 // tailStart (the end of the last complete line: where the partial last line begins). A record closes when the next start
-// line arrives, so the open one stays in carry until then (or until the idle flush or a retirement). When a record is
-// open buf[0] is its header and buf[:r.scanned] has already been classified.
+// line arrives, so the open one stays in carry until then (or until the idle flush, a retirement, or the record
+// crossing MaxRecordBytes: that closes it mid-buffer, truncated, and the lines after it are discarded and counted). An
+// open record is therefore never over the bound between reads. When a record is open buf[0] is its header and
+// buf[:r.scanned] has already been classified.
 func (t *Tailer) frameRecords(s *source, r *reader, buf []byte, base int64, b *Batch) (consumed, tailStart int) {
 	start := s.cfg.RecordStart
 	open, hdr, pos := r.open, 0, 0

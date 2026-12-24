@@ -133,22 +133,72 @@ func TestRecordSingleReadOverBound(t *testing.T) {
 	}
 }
 
-// chunkStream covers every framing path: an orphan, a record whose body crosses MaxRecordBytes, a normal multi-line
-// record, a record flushed by the idle timer and a lone header. MaxRecordBytes 256 makes the bound fire inside the stream.
+// chunkStream covers the framing paths: an orphan, a record whose body crosses MaxRecordBytes, a normal multi-line record,
+// a record closed by a later start line, and the last record, which only the idle flush closes. MaxRecordBytes 256 makes
+// the bound fire inside the stream.
 var chunkStream = "  stray orphan\n" +
 	recHeader + strings.Repeat(strings.Repeat("c", 60)+"\n", 6) +
 	"2026-12-24 10:00:01 INFO next\n" + recFrame +
 	"2026-12-24 10:00:02 WARN after\n" + recTB + recExc +
 	"2026-12-24 10:00:03 ERROR short\n" + recExc
 
+// crlfStream is chunkStream's CRLF twin: every line ends "\r\n", and one continuation line (62 bytes) is longer than
+// MaxLineBytes 40 (crlfMut), so the over-long path runs inside an open record. It is split at every byte offset too.
+var crlfStream = "stray orphan\r\n" +
+	"2026-12-24 10:00:00 ERROR boom\r\n" +
+	"  short frame\r\n" +
+	"  " + strings.Repeat("L", 60) + "\r\n" +
+	"  after long\r\n" +
+	"2026-12-24 10:00:01 INFO next\r\n" +
+	"Traceback (most recent call last):\r\n" +
+	"  File \"a.py\", line 1, in <module>\r\n" +
+	"ValueError: x\r\n" +
+	"2026-12-24 10:00:02 ERROR short\r\n" +
+	"ValueError: y\r\n"
+
 func chunkMut(c *Config) { c.MaxRecordBytes = 256 }
 
-// chunkRun delivers chunkStream in the given pieces (one poll after each write), flushes, and returns the events and counters.
-func chunkRun(t *testing.T, pieces []string) ([]boundEvent, boundCounters) {
+func crlfMut(c *Config) {
+	c.MaxRecordBytes = 256
+	c.MaxLineBytes = 40
+}
+
+// chunkLayout is one way of delivering a stream: every piece is one write followed by one poll.
+type chunkLayout struct {
+	name   string
+	pieces []string
+	// restartAt are the poll indexes after which the restart test rebuilds the Tailer. A two-way split restarts only after
+	// its first poll (the one that leaves the open record in carry): every later restart replays the same bytes, and the
+	// no-restart arm is TestRecordChunkInvariance's job. The restart matrix is the expensive part (about 2.4 ms per run).
+	restartAt []int
+}
+
+// chunkLayouts returns the one-line-per-write layout and every two-way split of stream at a byte offset.
+func chunkLayouts(stream string) []chunkLayout {
+	var perLine []string
+	for line := range strings.SplitAfterSeq(stream, "\n") {
+		if line != "" {
+			perLine = append(perLine, line)
+		}
+	}
+	// Poll i is the i-th write's poll; the two idle-flush polls follow the writes, so the one-line layout restarts after all of them.
+	every := make([]int, len(perLine)+2)
+	for i := range every {
+		every[i] = i
+	}
+	layouts := []chunkLayout{{name: "one line per write", pieces: perLine, restartAt: every}}
+	for k := 1; k < len(stream); k++ {
+		layouts = append(layouts, chunkLayout{name: fmt.Sprintf("split at byte %d", k), pieces: []string{stream[:k], stream[k:]}, restartAt: []int{0}})
+	}
+	return layouts
+}
+
+// chunkRun delivers the pieces (one poll after each write), flushes, and returns the events and counters.
+func chunkRun(t *testing.T, mut func(*Config), pieces []string) ([]boundEvent, boundCounters) {
 	t.Helper()
 	path, state := recPath(t)
 	clk := &recClock{now: recTime}
-	tl := recSeed(t, path, state, clk, chunkMut)
+	tl := recSeed(t, path, state, clk, mut)
 	var events []boundEvent
 	for _, p := range pieces {
 		appendTo(t, path, p)
@@ -158,38 +208,21 @@ func chunkRun(t *testing.T, pieces []string) ([]boundEvent, boundCounters) {
 	return events, boundCountersOf(tl.Stats())
 }
 
-func TestRecordChunkInvariance(t *testing.T) {
-	wantEvents, wantCounts := chunkRun(t, []string{chunkStream})
-	if wantCounts.RecordsTruncated != 1 || wantCounts.RecordDiscardedLines == 0 {
+// checkChunkInvariance requires every layout of stream to emit the events and counters of the whole-write run. wantTruncated
+// is the baseline's RecordsTruncated, so the stream is known to exercise the bound.
+func checkChunkInvariance(t *testing.T, stream string, mut func(*Config), wantTruncated uint64) {
+	t.Helper()
+	wantEvents, wantCounts := chunkRun(t, mut, []string{stream})
+	if wantCounts.RecordsTruncated != wantTruncated || wantCounts.RecordDiscardedLines == 0 {
 		t.Fatalf("baseline does not exercise the bound: %+v", wantCounts)
 	}
 
-	var perLine []string
-	for line := range strings.SplitAfterSeq(chunkStream, "\n") {
-		if line != "" {
-			perLine = append(perLine, line)
-		}
-	}
-
-	variants := []struct {
-		name   string
-		pieces []string
-	}{
-		{name: "one line per write", pieces: perLine},
-	}
-	for k := 1; k < len(chunkStream); k++ {
-		variants = append(variants, struct {
-			name   string
-			pieces []string
-		}{name: fmt.Sprintf("split at byte %d", k), pieces: []string{chunkStream[:k], chunkStream[k:]}})
-	}
-
-	// Parallel: each variant owns its TempDir, Tailer and state file, and one variant costs ~15 ms of file and state I/O, so
-	// the ~600 split points run inside the 2 s budget only when they overlap.
-	for _, v := range variants {
+	// Parallel: each layout owns its TempDir, Tailer and state file, and one layout costs ~15 ms of file and state I/O, so
+	// the hundreds of split points run inside the time budget only when they overlap.
+	for _, v := range chunkLayouts(stream) {
 		t.Run(v.name, func(t *testing.T) {
 			t.Parallel()
-			events, counts := chunkRun(t, v.pieces)
+			events, counts := chunkRun(t, mut, v.pieces)
 			if fmt.Sprint(events) != fmt.Sprint(wantEvents) {
 				t.Fatalf("events differ from whole-write run:\n got %+v\nwant %+v", events, wantEvents)
 			}
@@ -200,13 +233,21 @@ func TestRecordChunkInvariance(t *testing.T) {
 	}
 }
 
+func TestRecordChunkInvariance(t *testing.T) {
+	checkChunkInvariance(t, chunkStream, chunkMut, 1)
+}
+
+func TestRecordChunkInvarianceCRLF(t *testing.T) {
+	checkChunkInvariance(t, crlfStream, crlfMut, 1)
+}
+
 // restartRun is chunkRun with the Tailer dropped and rebuilt right after poll restartAt (-1 never restarts). It returns the
 // events and the counters summed across every Tailer lifetime.
-func restartRun(t *testing.T, pieces []string, restartAt int) ([]boundEvent, boundCounters) {
+func restartRun(t *testing.T, mut func(*Config), pieces []string, restartAt int) ([]boundEvent, boundCounters) {
 	t.Helper()
 	path, state := recPath(t)
 	clk := &recClock{now: recTime}
-	tl := recSeed(t, path, state, clk, chunkMut)
+	tl := recSeed(t, path, state, clk, mut)
 	var events []boundEvent
 	var counts boundCounters
 	poll := 0
@@ -215,7 +256,7 @@ func restartRun(t *testing.T, pieces []string, restartAt int) ([]boundEvent, bou
 		if poll == restartAt {
 			counts = counts.add(boundCountersOf(tl.Stats()))
 			_ = tl.Close()
-			tl = recTailer(t, state, path, clk, chunkMut)
+			tl = recTailer(t, state, path, clk, mut)
 		}
 		poll++
 	}
@@ -230,28 +271,87 @@ func restartRun(t *testing.T, pieces []string, restartAt int) ([]boundEvent, bou
 	return events, counts.add(boundCountersOf(tl.Stats()))
 }
 
-// TestRecordRestartEquivalenceCounters compares the emitted sequence and the summed counters across lifetimes. RecordContinuations
-// is left out on purpose: it counts frame work, and a restart legitimately re-frames an open record's carry, so it is per
-// lifetime by design (all stats are in-memory per process). TestRecordChunkInvariance still asserts it for one lifetime.
+// TestRecordRestartEquivalenceCounters compares the emitted sequence and the summed counters across lifetimes, for the
+// whole-write run and every layout of chunkStream (one line per write and every two-way split), with and without a restart
+// after each poll. RecordContinuations is left out on purpose: it counts frame work, and a restart legitimately re-frames an
+// open record's carry, so it is per lifetime by design (all stats are in-memory per process). TestRecordChunkInvariance still
+// asserts it for one lifetime.
+//
+// The two-way splits are what make this discriminating. A restart after the first write leaves the open record in carry, and
+// the second write then carries the bound crossing plus further lines in ONE read. A once-per-buffer bound would count those
+// lines as continuations, while the per-line bound discards them, so the summed RecordDiscardedLines differ.
 func TestRecordRestartEquivalenceCounters(t *testing.T) {
-	var perLine []string
-	for line := range strings.SplitAfterSeq(chunkStream, "\n") {
-		if line != "" {
-			perLine = append(perLine, line)
-		}
-	}
-	wantEvents, wantCounts := restartRun(t, perLine, -1)
+	wantEvents, wantCounts := restartRun(t, chunkMut, []string{chunkStream}, -1)
 	wantCounts.RecordContinuations = 0
 
-	for k := range len(perLine) + 2 {
-		events, counts := restartRun(t, perLine, k)
-		counts.RecordContinuations = 0
-		// Errorf, not Fatalf: every restart point is reported so the set of points that differ is visible in one run.
-		if fmt.Sprint(events) != fmt.Sprint(wantEvents) {
-			t.Errorf("restart after poll %d: events differ:\n got %+v\nwant %+v", k, events, wantEvents)
-		}
-		if counts != wantCounts {
-			t.Errorf("restart after poll %d: counters summed over both lifetimes differ:\n got %+v\nwant %+v", k, counts, wantCounts)
-		}
+	for _, v := range chunkLayouts(chunkStream) {
+		t.Run(v.name, func(t *testing.T) {
+			t.Parallel()
+			for _, restartAt := range v.restartAt {
+				events, counts := restartRun(t, chunkMut, v.pieces, restartAt)
+				counts.RecordContinuations = 0
+				// Errorf, not Fatalf: every restart point is reported so the set of points that differ is visible in one run.
+				if fmt.Sprint(events) != fmt.Sprint(wantEvents) {
+					t.Errorf("restart after poll %d: events differ:\n got %+v\nwant %+v", restartAt, events, wantEvents)
+				}
+				if counts != wantCounts {
+					t.Errorf("restart after poll %d: counters summed over both lifetimes differ:\n got %+v\nwant %+v", restartAt, counts, wantCounts)
+				}
+			}
+		})
 	}
+}
+
+// crlfRecord builds a CRLF record whose content, measured as the bound measures it (every byte before the final line
+// ending), is exactly n bytes: a header line and one continuation line.
+func crlfRecord(n int) string {
+	head := "2026-12-24 10:00:00 ERROR crlf\r\n"
+	return head + "  " + strings.Repeat("y", n-len(head)-2) + "\r\n"
+}
+
+// TestRecordCRLFExactMax pins the CRLF boundary at MaxRecordBytes: a record whose content is exactly the bound stays open
+// with no start line after it, and the lines that follow it in a later write are not dropped as discarded.
+func TestRecordCRLFExactMax(t *testing.T) {
+	const maxRecord = 1024
+	content := crlfRecord(maxRecord)[:maxRecord]
+	mut := func(c *Config) { c.MaxRecordBytes = maxRecord }
+
+	t.Run("closed intact by the next start line", func(t *testing.T) {
+		path, state := recPath(t)
+		clk := &recClock{now: recTime}
+		tl := recSeed(t, path, state, clk, mut)
+
+		appendTo(t, path, crlfRecord(maxRecord))
+		if got := recLines(t, tl); len(got) != 0 {
+			t.Fatalf("a CRLF record at exactly MaxRecordBytes must stay open until a start line, got %q", recStrings(got))
+		}
+		appendTo(t, path, recNext)
+		got := recLines(t, tl)
+		if len(got) != 1 || got[0].Truncated || string(got[0].Text) != content {
+			t.Fatalf("got %d records truncated=%v, want one intact untruncated %d-byte record", len(got), len(got) == 1 && got[0].Truncated, maxRecord)
+		}
+		if st := tl.Stats(); st.RecordDiscardedLines != 0 {
+			t.Fatalf("RecordDiscardedLines=%d, want 0", st.RecordDiscardedLines)
+		}
+	})
+
+	t.Run("one continuation in a later write crosses the bound and is not discarded", func(t *testing.T) {
+		path, state := recPath(t)
+		clk := &recClock{now: recTime}
+		tl := recSeed(t, path, state, clk, mut)
+
+		appendTo(t, path, crlfRecord(maxRecord))
+		if got := recLines(t, tl); len(got) != 0 {
+			t.Fatalf("a CRLF record at exactly MaxRecordBytes must stay open, got %q", recStrings(got))
+		}
+		appendTo(t, path, "  tail\r\n")
+		got := recLines(t, tl)
+		if len(got) != 1 || !got[0].Truncated || string(got[0].Text) != content {
+			t.Fatalf("got %d records, want one %d-byte record truncated at the crossing line", len(got), maxRecord)
+		}
+		// Two continuations: the record's own content line, then the crossing line. Neither is a discard.
+		if st := tl.Stats(); st.RecordDiscardedLines != 0 || st.RecordContinuations != 2 {
+			t.Fatalf("RecordDiscardedLines=%d RecordContinuations=%d, want 0 and 2: the crossing line is a continuation, not a discard", st.RecordDiscardedLines, st.RecordContinuations)
+		}
+	})
 }
