@@ -53,6 +53,10 @@ type SourceConfig struct {
 	// existing config is unchanged. It is ignored for a Security source, which
 	// is never floored.
 	MinSeverity Severity
+	// RecordStart opts the source into multi-line records: it reports whether a line (trailing '\r' trimmed) STARTS a
+	// record; every following line that does not belongs to that record (a traceback rides on its ERROR header). Nil, the
+	// zero value, keeps one Line per line, byte-identical to before. It must be cheap: it runs once per line.
+	RecordStart func(line []byte) bool
 }
 
 // Config configures a Tailer. Zero values take the documented defaults.
@@ -104,6 +108,12 @@ type Config struct {
 	// (logrotate's HUP) are still delivered. It ends early once the new file
 	// has data. Default 30 s.
 	RotateGrace time.Duration
+	// RecordIdle is how long an open multi-line record may sit with no new bytes before it is emitted (a quiet
+	// application's last traceback). Default 2 s. Only sources with RecordStart use it.
+	RecordIdle time.Duration
+	// MaxRecordBytes bounds a multi-line record: a longer one is emitted once, Truncated, and the rest is skipped up to
+	// the next start line. Default 256 KiB. Only sources with RecordStart use it.
+	MaxRecordBytes int
 
 	Now func() time.Time
 }
@@ -196,6 +206,11 @@ type Stats struct {
 	LongLines                            uint64
 	Redeliveries, StateWrites            uint64
 	StateWriteErrors, StateResets        uint64
+	// Multi-line sources only (SourceConfig.RecordStart). Records counts emitted records, RecordContinuations the lines
+	// joined onto an open record, RecordOrphans non-start lines with no open record (each emitted alone, never skipped),
+	// RecordIdleFlushes records closed by RecordIdle, RecordsTruncated records cut at MaxRecordBytes. On such a source
+	// LinesRead and LinesEmitted count records.
+	Records, RecordContinuations, RecordOrphans, RecordIdleFlushes, RecordsTruncated uint64
 }
 
 type reader struct {
@@ -210,6 +225,12 @@ type reader struct {
 	pendStart int64
 	carry     []byte
 	skipping  bool
+	// Multi-line records (record.go). skipRec: the open record outgrew MaxRecordBytes, carry holds only its head and bytes
+	// are discarded to the next start line; skipTail is the partial last line kept meanwhile, skipAtLine whether the data
+	// begins on a line boundary. lastData is when bytes last arrived, for the idle flush.
+	skipRec, skipAtLine bool
+	skipTail            []byte
+	lastData            time.Time
 	// tailLen/tailSum fingerprint the bytes ending at readOff, to notice a live
 	// file that was truncated and regrown between polls.
 	tailLen    int
@@ -223,6 +244,7 @@ func (r *reader) committed() int64 { return r.pendStart }
 
 func (r *reader) reset() {
 	r.readOff, r.pendStart, r.carry, r.skipping, r.tailLen = 0, 0, nil, false, 0
+	r.skipRec, r.skipAtLine, r.skipTail = false, false, nil
 }
 
 type source struct {
@@ -295,6 +317,12 @@ func New(cfg Config) (*Tailer, error) {
 	}
 	if cfg.RotateGrace <= 0 {
 		cfg.RotateGrace = 30 * time.Second
+	}
+	if cfg.RecordIdle <= 0 {
+		cfg.RecordIdle = defaultRecordIdle
+	}
+	if cfg.MaxRecordBytes <= 0 {
+		cfg.MaxRecordBytes = defaultMaxRecordBytes
 	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
@@ -858,6 +886,9 @@ func (t *Tailer) readReader(s *source, r *reader, budget *int64, b *Batch) (bool
 		n = *budget
 	}
 	if n <= 0 {
+		if s.cfg.RecordStart != nil {
+			t.idleFlush(s, r, size, b)
+		}
 		return r.readOff >= size, 0, nil
 	}
 	buf := make([]byte, len(r.carry)+int(n))
@@ -881,6 +912,9 @@ func (t *Tailer) readReader(s *source, r *reader, budget *int64, b *Batch) (bool
 		t.setTail(r)
 	}
 
+	if s.cfg.RecordStart != nil {
+		return t.readFramed(s, r, buf, chunk, chunkBase, size, nr, b)
+	}
 	if r.skipping {
 		i := bytes.IndexByte(chunk, '\n')
 		if i < 0 {
@@ -917,6 +951,9 @@ func (t *Tailer) readReader(s *source, r *reader, budget *int64, b *Batch) (bool
 
 // flushCarry emits the partial last line of a file that will not grow.
 func (t *Tailer) flushCarry(s *source, r *reader, b *Batch) {
+	if t.flushSkippedRecord(s, r, b) {
+		return
+	}
 	if len(r.carry) == 0 && !r.skipping {
 		return
 	}
