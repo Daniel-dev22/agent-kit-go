@@ -1,0 +1,560 @@
+package logtail
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Daniel-dev22/agent-kit-go/logtemplate"
+)
+
+// prioClassify reads "<program> <LEVEL> <message>". The message is the repeat
+// key; a message containing BYPASS asks to bypass the severity floor.
+func prioClassify(_ string, line []byte) Info {
+	prog, rest, _ := bytes.Cut(line, []byte(" "))
+	lvl, msg, _ := bytes.Cut(rest, []byte(" "))
+	var sev Severity
+	switch string(lvl) {
+	case "DEBUG":
+		sev = SevDebug
+	case "INFO":
+		sev = SevInfo
+	case "WARN":
+		sev = SevWarning
+	case "ERR":
+		sev = SevErr
+	}
+	return Info{Program: string(prog), Severity: sev, Key: msg, BypassFloor: bytes.Contains(msg, []byte("BYPASS"))}
+}
+
+var prioT0 = time.Unix(1_800_000_000, 0)
+
+type prioEnv struct {
+	t     *testing.T
+	cfg   Config
+	tl    *Tailer
+	clk   *fakeClock
+	path  string
+	state string
+}
+
+func defaultRules() []PriorityRule {
+	return []PriorityRule{{Name: "r", Logger: "app", Class: P2, Action: PriorityCollapse, Window: 60 * time.Second}}
+}
+
+func newPrioEnv(t *testing.T, rules []PriorityRule, mut func(*Config)) *prioEnv {
+	t.Helper()
+	dir := t.TempDir()
+	e := &prioEnv{t: t, clk: &fakeClock{t: prioT0}, path: filepath.Join(dir, "syslog"), state: filepath.Join(dir, "state.json")}
+	appendTo(t, e.path, "init\n")
+	e.cfg = Config{
+		StatePath: e.state, Sources: []SourceConfig{{Name: "syslog", Path: e.path}},
+		Classify: prioClassify, Priority: rules, Now: e.clk.now,
+	}
+	if mut != nil {
+		mut(&e.cfg)
+	}
+	e.open()
+	e.feed() // first run seeks to the end
+	return e
+}
+
+func (e *prioEnv) open() {
+	e.t.Helper()
+	tl, err := New(e.cfg)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	e.t.Cleanup(func() { _ = tl.Close() })
+	e.tl = tl
+}
+
+func (e *prioEnv) reopen() {
+	e.t.Helper()
+	if err := e.tl.Close(); err != nil {
+		e.t.Fatal(err)
+	}
+	e.open()
+}
+
+// poll polls without acknowledging and returns the batch lines with their text copied.
+func (e *prioEnv) poll() (*Batch, []Line) {
+	e.t.Helper()
+	b, err := e.tl.Poll()
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	if b == nil {
+		return nil, nil
+	}
+	out := make([]Line, len(b.Lines))
+	for i, l := range b.Lines {
+		l.Text = bytes.Clone(l.Text)
+		out[i] = l
+	}
+	return b, out
+}
+
+// feed appends the lines to the source, polls once and acknowledges.
+func (e *prioEnv) feed(lines ...string) []Line {
+	e.t.Helper()
+	if len(lines) > 0 {
+		appendTo(e.t, e.path, strings.Join(lines, "\n")+"\n")
+	}
+	b, out := e.poll()
+	if b != nil {
+		if err := e.tl.Ack(b); err != nil {
+			e.t.Fatal(err)
+		}
+	}
+	return out
+}
+
+func split(ls []Line) (plain, markers []Line) {
+	for _, l := range ls {
+		if l.Marker {
+			markers = append(markers, l)
+		} else {
+			plain = append(plain, l)
+		}
+	}
+	return plain, markers
+}
+
+func conn(n int) string { return "app WARN conn refused from 10.0.0." + strconv.Itoa(n) }
+
+func TestPriorityResolveFirstMatchByClass(t *testing.T) {
+	rules := []PriorityRule{
+		{Name: "p0", Logger: "kernel", MinSev: SevErr, Class: P0},
+		{Name: "p1", Logger: "app-*", MinSev: SevWarning, MaxSev: SevWarning, Class: P1, Action: PriorityCollapse, Window: time.Minute},
+		{Name: "p2", Logger: "app-*", Class: P2, Action: PriorityCollapse, Window: time.Minute},
+		{Name: "p3", MaxSev: SevInfo, Class: P3, Action: PriorityDrop, Window: time.Minute},
+	}
+	p, err := compilePriority(rules, []string{"s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		prog  string
+		sev   Severity
+		want  int
+		class string
+	}{
+		{"kernel", SevErr, 0, "P0"},
+		{"kernel", SevInfo, 3, "P3"},
+		{"app-web", SevWarning, 1, "P1"},
+		{"app-web", SevErr, 2, "P2"},
+		{"app-web", SevInfo, 2, "P2"},
+		{"app", SevWarning, -1, ""}, // the glob needs the "app-" prefix; WARN is above the P3 range
+		{"other", SevErr, -1, ""},
+		{"other", SevDebug, 3, "P3"},
+		{"other", SevUnknown, 3, "P3"},
+	} {
+		got := p.resolve(c.prog, c.sev)
+		if got != c.want {
+			t.Errorf("%s/%d: rule %d, want %d", c.prog, c.sev, got, c.want)
+			continue
+		}
+		if got >= 0 && p.rules[got].className != c.class {
+			t.Errorf("%s/%d: class %s, want %s", c.prog, c.sev, p.rules[got].className, c.class)
+		}
+	}
+}
+
+func TestPriorityRuleValidation(t *testing.T) {
+	for name, rules := range map[string][]PriorityRule{
+		"no name":        {{Action: PriorityKeep}},
+		"duplicate name": {{Name: "a"}, {Name: "a"}},
+		"no window":      {{Name: "a", Action: PriorityCollapse}},
+		"reemit<window":  {{Name: "a", Action: PriorityDrop, Window: time.Hour, Reemit: time.Minute}},
+		"sev range":      {{Name: "a", MinSev: SevErr, MaxSev: SevInfo}},
+		"bad action":     {{Name: "a", Action: 9}},
+	} {
+		if _, err := compilePriority(rules, []string{"s"}); err == nil {
+			t.Errorf("%s: want an error", name)
+		}
+	}
+}
+
+func TestPriorityCollapseWindowMarker(t *testing.T) {
+	e := newPrioEnv(t, defaultRules(), nil)
+	got := e.feed(conn(1), conn(2), conn(3), conn(4), conn(5))
+	if len(got) != 1 || got[0].Marker || string(got[0].Text) != conn(1) {
+		t.Fatalf("first poll shipped %v, want only the first line", texts(&Batch{Lines: got}))
+	}
+	st := e.tl.Stats()
+	if st.LinesRead != 5 || st.LinesEmitted != 1 || st.PriorityCollapsed != 4 || st.PriorityByClass["P2"] != 4 {
+		t.Fatalf("stats after window opens: %+v", st)
+	}
+	if got := e.feed(); got != nil {
+		t.Fatalf("window still open, got %v", got)
+	}
+	e.clk.advance(61 * time.Second)
+	plain, markers := split(e.feed())
+	if len(plain) != 0 || len(markers) != 1 {
+		t.Fatalf("want exactly one marker, got %d plain %d markers", len(plain), len(markers))
+	}
+	m := markers[0]
+	if m.Repeat != 4 || !strings.HasPrefix(string(m.Text), "collapsed 4: ") || m.MarkerRule != "r" || m.Source != "syslog" {
+		t.Fatalf("marker %+v text %q", m, m.Text)
+	}
+	if id := m.ID(); !strings.HasPrefix(id, "m-syslog-r-") || !strings.HasSuffix(id, "-"+strconv.FormatInt(prioT0.Unix(), 10)) {
+		t.Fatalf("marker ID %q", id)
+	}
+	st = e.tl.Stats()
+	if st.LinesRead != 5 || st.PriorityMarkers != 1 {
+		t.Fatalf("markers must not count as lines read: %+v", st)
+	}
+	if got := e.feed(); got != nil {
+		t.Fatalf("marker shipped twice: %v", got)
+	}
+	// Still one episode: a repeat after the window closed is held, and the
+	// next window's marker has a different ID.
+	e.clk.advance(time.Second)
+	if got := e.feed(conn(9)); got != nil {
+		t.Fatalf("repeat inside the episode shipped: %v", got)
+	}
+	e.clk.advance(61 * time.Second)
+	_, markers = split(e.feed())
+	if len(markers) != 1 || markers[0].Repeat != 1 || markers[0].ID() == m.ID() {
+		t.Fatalf("second marker %+v", markers)
+	}
+}
+
+func TestPriorityDropWindowMarker(t *testing.T) {
+	rules := []PriorityRule{{Name: "d", Logger: "app", Class: P3, Action: PriorityDrop, Window: 30 * time.Second}}
+	e := newPrioEnv(t, rules, nil)
+	got := e.feed(conn(1), conn(2), conn(3))
+	if len(got) != 1 {
+		t.Fatalf("shipped %d, want the first line only", len(got))
+	}
+	st := e.tl.Stats()
+	if st.PriorityDropped != 2 || st.DroppedByReason[ReasonPriority] != 2 || st.DroppedBySourceReason["syslog:priority"] != 2 || st.PriorityByClass["P3"] != 2 {
+		t.Fatalf("drop counters: %+v", st)
+	}
+	e.clk.advance(31 * time.Second)
+	_, markers := split(e.feed())
+	if len(markers) != 1 || markers[0].Repeat != 2 || !strings.HasPrefix(string(markers[0].Text), "dropped 2: ") {
+		t.Fatalf("markers %+v", markers)
+	}
+}
+
+func TestPriorityRateDroppedFirstLineDoesNotOpenWindow(t *testing.T) {
+	e := newPrioEnv(t, defaultRules(), func(c *Config) { c.RatePerSec, c.RateBurst = 1, 1 })
+	alpha, beta := "app WARN alpha failed 1", "app WARN beta failed 2"
+	got := e.feed(alpha, beta)
+	if len(got) != 1 || string(got[0].Text) != alpha {
+		t.Fatalf("shipped %v", texts(&Batch{Lines: got}))
+	}
+	if st := e.tl.Stats(); st.DroppedRate != 1 || st.PriorityCollapsed != 0 {
+		t.Fatalf("the rate-dropped line must not open a window: %+v", st)
+	}
+	e.clk.advance(2 * time.Second)
+	got = e.feed(beta, beta)
+	if len(got) != 1 || string(got[0].Text) != beta {
+		t.Fatalf("beta must ship once its token is back, got %v", texts(&Batch{Lines: got}))
+	}
+	if st := e.tl.Stats(); st.PriorityCollapsed != 1 {
+		t.Fatalf("beta's repeat is held now: %+v", st)
+	}
+}
+
+func TestPriorityStandingReemitAndNoFlap(t *testing.T) {
+	e := newPrioEnv(t, defaultRules(), nil)
+	var plain, standing int
+	var text string
+	for i := 0; i <= 19; i++ {
+		p, markers := split(e.feed(conn(i)))
+		plain += len(p)
+		for _, m := range markers {
+			if m.MarkerStanding {
+				standing++
+				text = string(m.Text)
+				if !strings.HasSuffix(m.ID(), "-s") {
+					t.Fatalf("standing ID %q", m.ID())
+				}
+			}
+		}
+		e.clk.advance(100 * time.Second)
+	}
+	if plain != 1 || standing != 1 || !strings.HasPrefix(text, "still held, held for 30m00s: ") {
+		t.Fatalf("plain %d standing %d text %q", plain, standing, text)
+	}
+	if st := e.tl.Stats(); st.PriorityStanding != 1 {
+		t.Fatalf("PriorityStanding %d", st.PriorityStanding)
+	}
+
+	// A key that recurs about once per Window must not flap: one episode, one shipped line.
+	e = newPrioEnv(t, defaultRules(), nil)
+	plain = 0
+	for i := 0; i < 15; i++ {
+		p, _ := split(e.feed(conn(i)))
+		plain += len(p)
+		e.clk.advance(70 * time.Second)
+	}
+	if plain != 1 {
+		t.Fatalf("flapping: %d lines shipped for one episode", plain)
+	}
+}
+
+func TestPriorityEpisodeEndsAfterIdleGap(t *testing.T) {
+	e := newPrioEnv(t, defaultRules(), nil)
+	if got := e.feed(conn(1)); len(got) != 1 {
+		t.Fatal("first line must ship")
+	}
+	e.clk.advance(1700 * time.Second) // gap below Reemit: still the same episode
+	if got, _ := split(e.feed(conn(2))); len(got) != 0 {
+		t.Fatalf("a recurrence inside Reemit shipped: %v", got)
+	}
+	e.clk.advance(1800 * time.Second) // idle for Reemit: the episode is over
+	if got, _ := split(e.feed(conn(3))); len(got) != 1 {
+		t.Fatalf("a recurrence after the idle gap must ship again, got %d", len(got))
+	}
+	if len(e.tl.pr.win) != 1 {
+		t.Fatalf("windows %d, want one fresh episode", len(e.tl.pr.win))
+	}
+}
+
+func TestPrioritySecurityNeverCollapsed(t *testing.T) {
+	dir := t.TempDir()
+	auth := filepath.Join(dir, "auth")
+	appendTo(t, auth, "init\n")
+	e := newPrioEnv(t, defaultRules(), func(c *Config) {
+		c.Sources = append(c.Sources, SourceConfig{Name: "auth", Path: auth, Security: true})
+	})
+	e.feed() // the auth source seeks to its end on the first poll
+	appendTo(t, auth, conn(1)+"\n"+conn(1)+"\n"+conn(1)+"\n")
+	got := e.feed()
+	if len(got) != 3 {
+		t.Fatalf("a Security source shipped %d of 3 identical lines", len(got))
+	}
+	if st := e.tl.Stats(); st.PriorityCollapsed != 0 || st.PriorityDropped != 0 || len(e.tl.pr.win) != 0 {
+		t.Fatalf("a Security line touched the table: %+v", st)
+	}
+}
+
+func TestPriorityRestartDoesNotReshipStandingKey(t *testing.T) {
+	e := newPrioEnv(t, defaultRules(), nil)
+	if got := e.feed(conn(1), conn(2)); len(got) != 1 {
+		t.Fatal("first line must ship, repeat must be held")
+	}
+	e.reopen()
+	e.clk.advance(10 * time.Second)
+	if got := e.feed(conn(3)); got != nil {
+		t.Fatalf("a restart re-shipped a held key: %v", texts(&Batch{Lines: got}))
+	}
+	e.clk.advance(61 * time.Second)
+	_, markers := split(e.feed())
+	if len(markers) != 1 || markers[0].Repeat != 2 {
+		t.Fatalf("the count must span the restart (1 before, 1 after), got %+v", markers)
+	}
+}
+
+func TestPriorityCrashBetweenPollAndAck(t *testing.T) {
+	e := newPrioEnv(t, defaultRules(), nil)
+	appendTo(t, e.path, conn(1)+"\n"+conn(2)+"\n")
+	_, first := e.poll() // no Ack: the process dies here
+	e.reopen()
+	_, again := e.poll()
+	if len(first) != 1 || len(again) != 1 || first[0].ID() != again[0].ID() || !bytes.Equal(first[0].Text, again[0].Text) {
+		t.Fatalf("re-evaluation differs: %v vs %v", first, again)
+	}
+
+	// A marker batch that was never acknowledged is rebuilt with the same ID and count.
+	e = newPrioEnv(t, defaultRules(), nil)
+	e.feed(conn(1), conn(2), conn(3))
+	e.clk.advance(61 * time.Second)
+	_, m1 := e.poll()
+	e.reopen()
+	_, m2 := e.poll()
+	if len(m1) != 1 || len(m2) != 1 || m1[0].ID() != m2[0].ID() || m1[0].Repeat != 2 || m2[0].Repeat != 2 {
+		t.Fatalf("marker after a crash: %+v vs %+v", m1, m2)
+	}
+}
+
+func TestPriorityStateSanitisedOnLoad(t *testing.T) {
+	e := newPrioEnv(t, defaultRules(), nil)
+	e.feed(conn(1), conn(2))
+	if len(e.tl.state.Debounce["r"]) != 1 {
+		t.Fatalf("window not committed with the batch: %+v", e.tl.state.Debounce)
+	}
+
+	// An unknown rule name is dropped.
+	e.cfg.Priority = []PriorityRule{{Name: "renamed", Logger: "app", Action: PriorityCollapse, Window: time.Minute}}
+	e.reopen()
+	if len(e.tl.pr.win) != 0 || e.tl.state.Debounce != nil {
+		t.Fatalf("a window of an unknown rule survived: %+v", e.tl.state.Debounce)
+	}
+	if got := e.feed(conn(3)); len(got) != 1 {
+		t.Fatal("the key must ship fresh under the renamed rule")
+	}
+
+	// A table removed altogether: no windows carried, and the state file stops carrying them.
+	e.cfg.Priority = nil
+	e.reopen()
+	e.feed(conn(4))
+	st, _, err := loadState(e.state)
+	if err != nil || st.Debounce != nil {
+		t.Fatalf("state %+v err %v", st.Debounce, err)
+	}
+}
+
+func TestPriorityFutureTimestampsClampedAndIdleExpired(t *testing.T) {
+	e := newPrioEnv(t, defaultRules(), nil)
+	e.feed(conn(1), conn(2))
+	e.feed("app WARN second template with other words")
+	st, _, err := loadState(e.state)
+	if err != nil || len(st.Debounce["r"]) != 2 {
+		t.Fatalf("state %+v err %v", st.Debounce, err)
+	}
+	now := e.clk.now().UnixNano()
+	i := 0
+	for k, ent := range st.Debounce["r"] {
+		if i == 0 { // an hour ahead: the clock stepped back
+			ent.Ep, ent.Last, ent.Seen, ent.Win = now+3.6e12, now+3.6e12, now+3.6e12, now+3.6e12
+		} else { // idle past twice Reemit
+			ent.Seen = now - int64(4000*time.Second)
+		}
+		st.Debounce["r"][k] = ent
+		i++
+	}
+	if err := writeState(e.state, st); err != nil {
+		t.Fatal(err)
+	}
+	e.reopen()
+	if len(e.tl.pr.win) != 1 {
+		t.Fatalf("windows %d, want the idle one expired", len(e.tl.pr.win))
+	}
+	for _, w := range e.tl.pr.win {
+		if w.Ep > now || w.Last > now || w.Seen > now || w.Win > now {
+			t.Fatalf("future timestamps not clamped: %+v", w)
+		}
+	}
+}
+
+func TestPriorityKeyCapShipsAndCounts(t *testing.T) {
+	e := newPrioEnv(t, defaultRules(), nil)
+	e.tl.pr.perSrc[0] = maxDebounceKeys
+	if got := e.feed(conn(1)); len(got) != 1 {
+		t.Fatal("an untracked first line must still ship")
+	}
+	if st := e.tl.Stats(); st.PriorityOverflow != 1 || len(e.tl.pr.win) != 0 {
+		t.Fatalf("overflow %d windows %d", st.PriorityOverflow, len(e.tl.pr.win))
+	}
+}
+
+// invariant is the accounting identity: every line read is exactly one of
+// emitted, collapsed or dropped. Markers are not lines and are outside it.
+func invariant(st Stats) (sum uint64) {
+	return st.LinesEmitted + st.Collapsed + st.PriorityCollapsed + st.DroppedProgram + st.DroppedSeverity +
+		st.DroppedRate + st.DroppedRateSecurity + st.PriorityDropped
+}
+
+func TestPriorityAccountingInvariant(t *testing.T) {
+	long := "app WARN " + strings.Repeat("x", 80)
+	lines := []string{
+		"noisy WARN dropped by program",
+		"app DEBUG below the floor",
+		"app DEBUG BYPASS below the floor but kept",
+		"app INFO steady", "app INFO steady", "app INFO steady",
+		long,
+		"app ERR boom 1", "app ERR boom 2", "app ERR boom 3", "app ERR other thing 4",
+		"app ERR rate victim 5", "app ERR rate victim six 6", "app ERR yet another 7",
+	}
+	for name, rules := range map[string][]PriorityRule{
+		"unmodified paths": nil,
+		"with a table": {
+			{Name: "boom", Logger: "app", MinSev: SevErr, Class: P1, Action: PriorityCollapse, Window: time.Minute},
+			{Name: "low", Logger: "app", MaxSev: SevInfo, Class: P3, Action: PriorityDrop, Window: time.Minute},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newPrioEnv(t, rules, func(c *Config) {
+				c.MinSeverity, c.DropPrograms, c.CollapseRepeats = SevInfo, []string{"noisy"}, true
+				c.MaxLineBytes, c.RatePerSec, c.RateBurst = 40, 1, 5
+			})
+			e.feed(lines...)
+			e.clk.advance(2 * time.Second)
+			e.feed(lines...)
+			e.clk.advance(61 * time.Second)
+			e.feed()
+			st := e.tl.Stats()
+			if st.LinesRead != uint64(2*len(lines)) {
+				t.Fatalf("LinesRead %d, want %d", st.LinesRead, 2*len(lines))
+			}
+			if got := invariant(st); got != st.LinesRead {
+				t.Fatalf("accounting identity broken: %d accounted for %d read: %+v", got, st.LinesRead, st)
+			}
+			if st.BypassedFloor == 0 || st.LongLines == 0 || st.DroppedRate == 0 {
+				t.Fatalf("the cases did not run: %+v", st)
+			}
+		})
+	}
+}
+
+func TestPriorityTemplateIDMatchesLogtemplate(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "logtemplate", "testdata", "template_golden.tsv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var inputs []string
+	for _, row := range strings.Split(string(raw), "\n") {
+		cols := strings.Split(row, "\t")
+		if strings.HasPrefix(row, "#") || len(cols) != 3 || cols[0] != "ops" {
+			continue
+		}
+		in, err := strconv.Unquote(cols[1])
+		if err != nil || strings.ContainsAny(in, "\n\r") || strings.TrimSpace(in) != in || in == "" {
+			continue
+		}
+		if inputs = append(inputs, in); len(inputs) == 5 {
+			break
+		}
+	}
+	if len(inputs) != 5 {
+		t.Fatalf("found %d golden inputs", len(inputs))
+	}
+	for i, in := range inputs {
+		t.Run(fmt.Sprint(i), func(t *testing.T) {
+			e := newPrioEnv(t, defaultRules(), func(c *Config) {
+				c.Classify = func(string, []byte) Info { return Info{Program: "app", Severity: SevWarning} }
+			})
+			e.feed(in, in)
+			e.clk.advance(61 * time.Second)
+			_, markers := split(e.feed())
+			want := uint64(logtemplate.TemplateID(logtemplate.AppendTemplate(nil, in)))
+			if len(markers) != 1 || markers[0].MarkerTpl != want {
+				t.Fatalf("marker %+v, want template id %x", markers, want)
+			}
+		})
+	}
+}
+
+func TestPriorityAllocs(t *testing.T) {
+	line := []byte("app WARN conn refused from 10.0.0.1")
+	run := func(t *testing.T, rules []PriorityRule) float64 {
+		e := newPrioEnv(t, rules, func(c *Config) { c.Classify = nil })
+		tl := e.tl
+		tl.now = e.clk.now()
+		b := &Batch{Lines: make([]Line, 0, 4)}
+		r := &reader{}
+		return testing.AllocsPerRun(200, func() {
+			b.Lines = b.Lines[:0]
+			tl.srcs[0].runIdx = -1
+			tl.emit(tl.srcs[0], r, 0, line, false, b)
+		})
+	}
+	if n := run(t, nil); n != 0 {
+		t.Errorf("emit with no Priority allocates %v per line, want 0", n)
+	}
+	// With a table, a held repeat (every run after the first opens nothing) is free too.
+	rules := []PriorityRule{{Name: "any", Class: P3, Action: PriorityCollapse, Window: time.Minute}}
+	if n := run(t, rules); n != 0 {
+		t.Errorf("a held repeat allocates %v per line, want 0", n)
+	}
+}

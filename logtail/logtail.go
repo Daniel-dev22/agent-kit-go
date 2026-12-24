@@ -116,6 +116,10 @@ type Config struct {
 	MaxRecordBytes int
 
 	Now func() time.Time
+
+	// Priority is the shipper-side priority/debounce table. Nil keeps every
+	// line on the ordinary path.
+	Priority []PriorityRule
 }
 
 // Line is one log line. Text aliases a read buffer and is valid until the
@@ -138,6 +142,16 @@ type Line struct {
 	// later file therefore never repeats an ID. 0 only for a file whose cursor
 	// was saved before generations existed.
 	Gen uint64
+
+	// Marker marks a synthetic line the priority table made: `collapsed N`,
+	// `dropped N` or a standing re-announcement. Repeat carries N, Text the
+	// message and the template. A marker has no file identity (Dev, Inode and
+	// Offset are 0) and is not counted in Stats.LinesRead.
+	Marker         bool
+	MarkerRule     string
+	MarkerTpl      uint64
+	MarkerWindow   int64 // unix seconds: the window start, or the time of a standing marker
+	MarkerStanding bool
 }
 
 // ID is stable across restarts and rotation: it is derived from the file
@@ -145,6 +159,9 @@ type Line struct {
 // The format is hex "dev-inode-offset", plus "-gen" when Gen is not 0; the
 // first three fields are unchanged from the format that had no generation.
 func (l Line) ID() string {
+	if l.Marker {
+		return l.markerID()
+	}
 	var buf [72]byte
 	b := strconv.AppendUint(buf[:0], l.Dev, 16)
 	b = append(b, '-')
@@ -154,6 +171,24 @@ func (l Line) ID() string {
 	if l.Gen != 0 {
 		b = append(b, '-')
 		b = strconv.AppendUint(b, l.Gen, 16)
+	}
+	return string(b)
+}
+
+// markerID is "m-<source>-<rule>-<template hex>-<window unix>", plus "-s" for a
+// standing marker. The "m-" prefix cannot occur in the hex dev-inode format,
+// and the window start is persisted, so a re-evaluation after a crash yields
+// the same ID.
+func (l Line) markerID() string {
+	b := append([]byte("m-"), l.Source...)
+	b = append(b, '-')
+	b = append(b, l.MarkerRule...)
+	b = append(b, '-')
+	b = strconv.AppendUint(b, l.MarkerTpl, 16)
+	b = append(b, '-')
+	b = strconv.AppendInt(b, l.MarkerWindow, 10)
+	if l.MarkerStanding {
+		b = append(b, "-s"...)
 	}
 	return string(b)
 }
@@ -168,6 +203,7 @@ type Batch struct {
 	Lines   []Line
 	seq     uint64
 	commits []commit
+	deb     []debDelta
 }
 
 // Stats are cumulative counters, for the drop counters P2 reports and for the
@@ -214,6 +250,16 @@ type Stats struct {
 	// RecordDiscardedLines counts complete lines dropped inside a discard span (the rest of a record that outgrew
 	// MaxRecordBytes, or the body of an over-long header): the only trace of that data beyond the head's Truncated flag.
 	RecordDiscardedLines uint64
+
+	// Priority table counters. PriorityCollapsed and PriorityDropped count the
+	// lines a rule held (a drop is also in DroppedByReason[ReasonPriority]);
+	// markers are not lines and are counted only in PriorityMarkers, of which
+	// PriorityStanding are standing re-announcements. PriorityOverflow counts
+	// first lines shipped untracked because a source hit its key cap.
+	// PriorityByClass counts held lines by rule class.
+	PriorityCollapsed, PriorityDropped, PriorityMarkers uint64
+	PriorityStanding, PriorityOverflow                  uint64
+	PriorityByClass                                     map[string]uint64
 }
 
 type reader struct {
@@ -260,6 +306,7 @@ type source struct {
 	runIdx    int
 	// lastGen is the highest generation this source has handed out or loaded.
 	lastGen uint64
+	idx     int // position in Config.Sources
 }
 
 // nextGen returns a generation above every one the source has used. It is
@@ -298,6 +345,8 @@ type Tailer struct {
 	seq    uint64
 	stats  Stats
 	closed bool
+	pr     *prio     // nil when Config.Priority is empty
+	now    time.Time // the current Poll's clock, the time of every hit in it
 }
 
 // New validates cfg and loads the durable state. No file is opened until Poll.
@@ -358,7 +407,9 @@ func New(cfg Config) (*Tailer, error) {
 	t.stats.DroppedBySource = map[string]uint64{}
 	t.stats.DroppedByReason = map[string]uint64{}
 	t.stats.DroppedBySourceReason = map[string]uint64{}
+	t.stats.PriorityByClass = map[string]uint64{}
 	seen := make(map[string]struct{}, len(cfg.Sources))
+	names := make([]string, 0, len(cfg.Sources))
 	for _, sc := range cfg.Sources {
 		if sc.Name == "" || sc.Path == "" {
 			return nil, errors.New("logtail: a source needs a Name and a Path")
@@ -367,11 +418,22 @@ func New(cfg Config) (*Tailer, error) {
 			return nil, fmt.Errorf("logtail: duplicate source name %q", sc.Name)
 		}
 		seen[sc.Name] = struct{}{}
-		t.srcs = append(t.srcs, &source{cfg: sc, runIdx: -1})
+		t.srcs = append(t.srcs, &source{cfg: sc, runIdx: -1, idx: len(names)})
+		names = append(names, sc.Name)
+	}
+	if t.pr, err = compilePriority(cfg.Priority, names); err != nil {
+		return nil, err
 	}
 	st, reset, err := loadState(cfg.StatePath)
 	if err != nil {
 		return nil, fmt.Errorf("logtail: load state: %w", err)
+	}
+	// Windows of a rule that no longer exists, an idle one, and every window
+	// when no table is configured are dropped here, so the first write is clean.
+	saved := st.Debounce
+	st.Debounce = nil
+	if t.pr != nil {
+		st.Debounce = t.pr.load(saved, cfg.Now())
 	}
 	t.state = st
 	if reset {
@@ -423,6 +485,10 @@ func (t *Tailer) Poll() (*Batch, error) {
 	now := t.cfg.Now()
 	t.f.refill(now)
 	b := &Batch{}
+	t.now = now
+	if t.pr != nil {
+		t.pr.tick(t, b, now)
+	}
 	var errs []error
 	for _, s := range t.srcs {
 		s.runIdx, s.runKey = -1, nil
@@ -431,10 +497,14 @@ func (t *Tailer) Poll() (*Batch, error) {
 		}
 	}
 	err := errors.Join(errs...)
+	if t.pr != nil {
+		b.deb = t.pr.delta()
+	}
 	if len(b.Lines) == 0 {
-		// Nothing to deliver, but the cursor may still have moved (dropped
-		// lines, a first-run seek, a truncation): persist it without the consumer.
-		if werr := t.commitLocked(b.commits); werr != nil {
+		// Nothing to deliver, but the cursor or a window may still have moved
+		// (dropped lines, a first-run seek, a truncation, a held repeat):
+		// persist it without the consumer.
+		if werr := t.commitLocked(b.commits, b.deb); werr != nil {
 			err = errors.Join(err, werr)
 		}
 		return nil, err
@@ -456,7 +526,7 @@ func (t *Tailer) Ack(b *Batch) error {
 	if b == nil || b != t.out {
 		return ErrStaleBatch
 	}
-	if err := t.commitLocked(b.commits); err != nil {
+	if err := t.commitLocked(b.commits, b.deb); err != nil {
 		return err
 	}
 	t.out = nil
@@ -472,6 +542,7 @@ func (t *Tailer) Stats() Stats {
 	s.DroppedBySource = cloneCounts(t.stats.DroppedBySource)
 	s.DroppedByReason = cloneCounts(t.stats.DroppedByReason)
 	s.DroppedBySourceReason = cloneCounts(t.stats.DroppedBySourceReason)
+	s.PriorityByClass = cloneCounts(t.stats.PriorityByClass)
 	return s
 }
 
@@ -498,17 +569,21 @@ func (t *Tailer) Close() error {
 	return errors.Join(errs...)
 }
 
-func (t *Tailer) commitLocked(cs []commit) error {
-	if len(cs) == 0 {
+func (t *Tailer) commitLocked(cs []commit, deb []debDelta) error {
+	if len(cs) == 0 && len(deb) == 0 {
 		return nil
 	}
 	next := t.state.cloneWith(cs)
+	next.Debounce = applyDebounce(t.state.Debounce, deb)
 	if err := writeState(t.cfg.StatePath, next); err != nil {
 		t.stats.StateWriteErrors++
 		return fmt.Errorf("logtail: write state: %w", err)
 	}
 	t.state = next
 	t.stats.StateWrites++
+	if t.pr != nil {
+		t.pr.clean(deb)
+	}
 	return nil
 }
 
@@ -999,6 +1074,9 @@ func (t *Tailer) emit(s *source, r *reader, off int64, line []byte, truncated bo
 		t.drop(s.cfg.Name, ReasonSeverity)
 		return
 	}
+	if t.pr != nil && !s.cfg.Security && t.pr.suppress(t, s, info.Program, info.Severity, info.Key) {
+		return // a repeat inside a live episode: counted and held, ships in a marker
+	}
 	if t.f.collapse && s.runIdx >= 0 && bytes.Equal(s.runKey, info.Key) {
 		b.Lines[s.runIdx].Repeat++
 		t.stats.Collapsed++
@@ -1020,6 +1098,9 @@ func (t *Tailer) emit(s *source, r *reader, off int64, line []byte, truncated bo
 	})
 	s.runIdx, s.runKey = len(b.Lines)-1, info.Key
 	t.stats.LinesEmitted++
+	if t.pr != nil {
+		t.pr.open(t) // the line was queued: only now does its episode start
+	}
 	// Counted here, where the line is actually kept: a below-floor line that the repeat collapse or the rate cap
 	// then drops is counted by Collapsed or DroppedRate, never as a bypass too.
 	if v == keepBypass {

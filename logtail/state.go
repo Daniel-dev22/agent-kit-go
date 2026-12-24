@@ -54,6 +54,9 @@ type pendRef struct {
 type stateFile struct {
 	Version int                 `json:"version"`
 	Sources map[string]srcState `json:"sources"`
+	// Debounce holds the priority windows, rule name -> key -> entry. Absent
+	// when no rule is configured or held, so the version stays 1.
+	Debounce map[string]debounceSrc `json:"debounce,omitempty"`
 }
 
 // loadState reads the state file. A missing file is a normal first run. A file
