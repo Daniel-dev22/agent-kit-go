@@ -292,24 +292,26 @@ func TestRecordCapOverflow(t *testing.T) {
 	clk := &recClock{now: recTime}
 	tl := recSeed(t, path, state, clk, func(c *Config) { c.MaxRecordBytes = 1024 })
 
-	// One record of about 5 KiB: its head is kept, the rest is skipped up to the next start line.
+	// One record of about 5 KiB: its truncated head is emitted AT THE OVERFLOW (nothing is held), the rest is dropped line by
+	// line up to the next start line.
 	body := strings.Repeat("  "+strings.Repeat("y", 100)+"\n", 50)
 	head := "2026-12-24 10:00:00 ERROR big\n"
 	appendTo(t, path, head+body)
-	if got := recLines(t, tl); got != nil {
-		t.Fatalf("overflowing record must be held until its next start, got %q", recStrings(got))
-	}
-
-	appendTo(t, path, recNext+"  cont\n2026-12-24 10:00:02 INFO after\n")
 	got := recLines(t, tl)
-	if len(got) != 2 {
-		t.Fatalf("got %d lines, want the truncated head and the next record", len(got))
+	if len(got) != 1 {
+		t.Fatalf("got %d lines, want the truncated head emitted at the overflow", len(got))
 	}
 	if !got[0].Truncated || len(got[0].Text) != 1024 || !strings.HasPrefix(string(got[0].Text), head) {
 		t.Fatalf("head: truncated=%v len=%d, want truncated 1024-byte head", got[0].Truncated, len(got[0].Text))
 	}
-	if got[1].Truncated || string(got[1].Text) != "2026-12-24 10:00:01 INFO next\n  cont" {
-		t.Fatalf("next record not intact: truncated=%v text=%q", got[1].Truncated, got[1].Text)
+
+	appendTo(t, path, recNext+"  cont\n2026-12-24 10:00:02 INFO after\n")
+	got = recLines(t, tl)
+	if len(got) != 1 {
+		t.Fatalf("got %d lines, want only the next record (the span after the head is dropped)", len(got))
+	}
+	if got[0].Truncated || string(got[0].Text) != "2026-12-24 10:00:01 INFO next\n  cont" {
+		t.Fatalf("next record not intact: truncated=%v text=%q", got[0].Truncated, got[0].Text)
 	}
 	if n := tl.Stats().RecordsTruncated; n != 1 {
 		t.Fatalf("RecordsTruncated=%d, want 1", n)
@@ -323,25 +325,23 @@ func TestRecordCapSplitStartLine(t *testing.T) {
 
 	body := strings.Repeat("  "+strings.Repeat("y", 100)+"\n", 50)
 	appendTo(t, path, "2026-12-24 10:00:00 ERROR big\n"+body)
-	if got := recLines(t, tl); got != nil {
-		t.Fatalf("overflowing record must be held, got %q", recStrings(got))
+	got := recLines(t, tl)
+	if len(got) != 1 || !got[0].Truncated {
+		t.Fatalf("want the truncated head emitted at the overflow, got %q", recStrings(got))
 	}
 
-	// The next record's start line is split across two reads while the tailer is skipping.
+	// The next record's start line is split across two reads while the tailer is in its discard span.
 	appendTo(t, path, "  more\n2026-12-24 INF")
 	if got := recLines(t, tl); got != nil {
-		t.Fatalf("skipping must emit nothing, got %q", recStrings(got))
+		t.Fatalf("a discard span must emit nothing, got %q", recStrings(got))
 	}
 	appendTo(t, path, "O second\n  cont\n2026-12-24 INFO after\n")
-	got := recLines(t, tl)
-	if len(got) != 2 {
-		t.Fatalf("got %d lines, want the truncated head and the split-start record", len(got))
+	got = recLines(t, tl)
+	if len(got) != 1 {
+		t.Fatalf("got %d lines, want the split-start record only", len(got))
 	}
-	if !got[0].Truncated {
-		t.Fatal("head must be marked Truncated")
-	}
-	if string(got[1].Text) != "2026-12-24 INFO second\n  cont" {
-		t.Fatalf("split start line lost or mangled: %q", got[1].Text)
+	if string(got[0].Text) != "2026-12-24 INFO second\n  cont" {
+		t.Fatalf("split start line lost or mangled: %q", got[0].Text)
 	}
 }
 

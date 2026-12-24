@@ -234,8 +234,10 @@ func TestRecordDurableTruncationClearsOpenRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	appendTo(t, path, "2026-12-24 INFO n1\n  x\n2026-12-24 INFO n2\n")
-	if got := pollAck(t, tl); !equal(got, []string{"2026-12-24 INFO n1\n  x"}) {
-		t.Fatalf("after truncate: got %q (s2, the open record before the truncate, must not come back)", got)
+	// H1: s2 was an open (complete-line) record when the file shrank. Its bytes are gone from the file, so it is emitted
+	// ONCE at the truncation (old offset, old gen) instead of being dropped; it must not come back afterwards.
+	if got := pollAck(t, tl); !equal(got, []string{"2026-12-24 INFO s2", "2026-12-24 INFO n1\n  x"}) {
+		t.Fatalf("after truncate: got %q (s2 must be flushed at the truncation, not lost)", got)
 	}
 	st := tl.Stats()
 	if st.Truncations != 1 {
@@ -245,8 +247,8 @@ func TestRecordDurableTruncationClearsOpenRecord(t *testing.T) {
 		t.Fatalf("RotationGaps=%d, want 0 (a shrink is a truncation, not a gap)", st.RotationGaps)
 	}
 	r := tl.srcs[0].rd[0]
-	if r.skipRec {
-		t.Fatal("skipRec survived the truncation")
+	if r.discard {
+		t.Fatal("discard mode survived the truncation")
 	}
 	if want := "2026-12-24 INFO n2\n"; string(r.carry) != want {
 		t.Fatalf("carry=%q, want only the new open record %q", r.carry, want)

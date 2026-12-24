@@ -37,6 +37,10 @@ type srcState struct {
 	// this one was still being drained, oldest first, the live file last), so a
 	// restart reads every one of them instead of only the saved cursor's file.
 	Pending []pendRef `json:"pending,omitempty"`
+	// Discard marks a cursor inside a multi-line record's discard span (the record outgrew MaxRecordBytes and was already
+	// emitted): the reader that resumes at Offset drops non-start lines instead of emitting them as orphans. Absent in
+	// state written before framing existed, and an older binary ignores it.
+	Discard bool `json:"discard,omitempty"`
 }
 
 // pendRef identifies a file queued behind the committed one. It carries no
