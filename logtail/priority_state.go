@@ -1,10 +1,13 @@
 package logtail
 
 import (
+	"bytes"
+	"encoding/json"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // debounceEntry is one held key. Times are unix nanoseconds.
@@ -18,32 +21,40 @@ type debounceEntry struct {
 	Tpl   string `json:"tpl"`
 }
 
-// debounceSrc is one rule's keys, "<source>|<template hash hex>" -> entry.
-type debounceSrc map[string]debounceEntry
+// dbKey is one key of a rule: the source and the template hash. It is a struct,
+// so no key string is built per key; "<source>|<hash hex>" exists only in the
+// encoder, where it is the wire key.
+type dbKey struct {
+	src string
+	tpl uint64
+}
+
+// debounceSrc is one rule's keys. On disk it is the object
+// {"<source>|<template hash hex>": entry}; MarshalJSON writes exactly the bytes
+// encoding/json wrote for the map[string]debounceEntry it replaces, so state
+// files interoperate in both directions.
+type debounceSrc map[dbKey]debounceEntry
 
 // debDelta is one key's change, carried by a Batch like its cursor commits and
 // applied at Ack, so cursor and windows reach disk in one atomic write.
 type debDelta struct {
 	k    dkey
 	rule string
-	key  string
+	key  dbKey
 	e    debounceEntry
 	del  bool
 }
 
-func (p *prio) persistKey(k dkey) string {
-	return p.srcNames[k.src] + "|" + strconv.FormatUint(k.tpl, 16)
-}
-
-// delta lists every key changed since the last durable write. The set stays
-// until commitLocked succeeds, so a failed write is retried by the next Poll.
+// delta lists every key changed since the last durable write, in no particular
+// order: applying it is order-free and the encoder sorts. The set stays until
+// commitLocked succeeds, so a failed write is retried by the next Poll.
 func (p *prio) delta() []debDelta {
 	if len(p.dirty) == 0 {
 		return nil
 	}
 	out := make([]debDelta, 0, len(p.dirty))
 	for k := range p.dirty {
-		d := debDelta{k: k, rule: p.rules[k.rule].Name, key: p.persistKey(k)}
+		d := debDelta{k: k, rule: p.rules[k.rule].Name, key: dbKey{src: p.srcNames[k.src], tpl: k.tpl}}
 		if e, ok := p.win[k]; ok {
 			d.e = *e
 		} else {
@@ -51,7 +62,6 @@ func (p *prio) delta() []debDelta {
 		}
 		out = append(out, d)
 	}
-	slices.SortFunc(out, func(a, b debDelta) int { return strings.Compare(a.rule+a.key, b.rule+b.key) })
 	return out
 }
 
@@ -62,41 +72,172 @@ func (p *prio) clean(deb []debDelta) {
 	}
 }
 
-// applyDebounce returns base with the deltas applied. Only the rules touched
-// are copied; the committed map is never mutated, so a failed write leaves it
-// as it was.
+// applyDebounce applies the deltas to base and returns it (base is updated in
+// place, O(delta) instead of a copy of every key per Ack). That is safe because
+// the committed map is only ever read as the base of the next write and is
+// never the source of truth: a failed write leaves the keys dirty, the next
+// Poll re-sends every one of them, and applying a delta twice is idempotent.
 func applyDebounce(base map[string]debounceSrc, deb []debDelta) map[string]debounceSrc {
 	if len(deb) == 0 {
 		return base
 	}
-	out := make(map[string]debounceSrc, len(base)+1)
-	for k, v := range base {
-		out[k] = v
+	if base == nil {
+		base = make(map[string]debounceSrc)
 	}
-	copied := map[string]struct{}{}
 	for _, d := range deb {
-		if _, ok := copied[d.rule]; !ok {
-			m := make(debounceSrc, len(out[d.rule])+1)
-			for k, v := range out[d.rule] {
-				m[k] = v
-			}
-			out[d.rule], copied[d.rule] = m, struct{}{}
-		}
+		m := base[d.rule]
 		if d.del {
-			delete(out[d.rule], d.key)
-		} else {
-			out[d.rule][d.key] = d.e
+			delete(m, d.key)
+			continue
 		}
+		if m == nil {
+			m = make(debounceSrc)
+			base[d.rule] = m
+		}
+		m[d.key] = d.e
 	}
-	for r, m := range out {
+	for r, m := range base {
 		if len(m) == 0 {
-			delete(out, r)
+			delete(base, r)
 		}
 	}
-	if len(out) == 0 {
+	if len(base) == 0 {
 		return nil
 	}
-	return out
+	return base
+}
+
+// MarshalJSON writes the keys sorted by their wire string, as encoding/json
+// sorts map keys, using strconv.Append* into two buffers and no reflection.
+func (m debounceSrc) MarshalJSON() ([]byte, error) {
+	type ref struct {
+		k        dbKey
+		off, end int
+	}
+	keys := make([]byte, 0, len(m)*24)
+	refs := make([]ref, 0, len(m))
+	for k := range m {
+		off := len(keys)
+		keys = append(keys, k.src...)
+		keys = append(keys, '|')
+		keys = strconv.AppendUint(keys, k.tpl, 16)
+		refs = append(refs, ref{k, off, len(keys)})
+	}
+	slices.SortFunc(refs, func(a, b ref) int { return bytes.Compare(keys[a.off:a.end], keys[b.off:b.end]) })
+	out := make([]byte, 0, len(m)*160+2)
+	out = append(out, '{')
+	for i, r := range refs {
+		if i > 0 {
+			out = append(out, ',')
+		}
+		out = appendJSONString(out, unsafeString(keys[r.off:r.end]))
+		out = append(out, ':')
+		out = appendEntry(out, m[r.k])
+	}
+	return append(out, '}'), nil
+}
+
+func appendEntry(out []byte, e debounceEntry) []byte {
+	out = append(out, `{"ep":`...)
+	out = strconv.AppendInt(out, e.Ep, 10)
+	out = append(out, `,"last":`...)
+	out = strconv.AppendInt(out, e.Last, 10)
+	out = append(out, `,"seen":`...)
+	out = strconv.AppendInt(out, e.Seen, 10)
+	if e.Win != 0 {
+		out = append(out, `,"win":`...)
+		out = strconv.AppendInt(out, e.Win, 10)
+	}
+	if e.Held != 0 {
+		out = append(out, `,"held":`...)
+		out = strconv.AppendUint(out, e.Held, 10)
+	}
+	if e.Since != 0 {
+		out = append(out, `,"since":`...)
+		out = strconv.AppendUint(out, e.Since, 10)
+	}
+	out = append(out, `,"tpl":`...)
+	out = appendJSONString(out, e.Tpl)
+	return append(out, '}')
+}
+
+const hexDigits = "0123456789abcdef"
+
+// appendJSONString quotes s exactly as encoding/json does with HTML escaping
+// on (its default): <, > and & as \u00XX, U+2028 and U+2029 escaped, invalid
+// UTF-8 as �.
+func appendJSONString(dst []byte, s string) []byte {
+	dst = append(dst, '"')
+	start := 0
+	for i := 0; i < len(s); {
+		if c := s[i]; c < utf8.RuneSelf {
+			if c >= 0x20 && c != '"' && c != '\\' && c != '<' && c != '>' && c != '&' {
+				i++
+				continue
+			}
+			dst = append(dst, s[start:i]...)
+			switch c {
+			case '\\', '"':
+				dst = append(dst, '\\', c)
+			case '\b':
+				dst = append(dst, '\\', 'b')
+			case '\f':
+				dst = append(dst, '\\', 'f')
+			case '\n':
+				dst = append(dst, '\\', 'n')
+			case '\r':
+				dst = append(dst, '\\', 'r')
+			case '\t':
+				dst = append(dst, '\\', 't')
+			default:
+				dst = append(dst, '\\', 'u', '0', '0', hexDigits[c>>4], hexDigits[c&0xF])
+			}
+			i++
+			start = i
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			dst = append(dst, s[start:i]...)
+			dst = append(dst, `\ufffd`...)
+			i += size
+			start = i
+			continue
+		}
+		if r == '\u2028' || r == '\u2029' {
+			dst = append(dst, s[start:i]...)
+			dst = append(dst, '\\', 'u', '2', '0', '2', hexDigits[r&0xF])
+			i += size
+			start = i
+			continue
+		}
+		i += size
+	}
+	dst = append(dst, s[start:]...)
+	return append(dst, '"')
+}
+
+// UnmarshalJSON reads the wire object. A key that is not "<source>|<hex>" is
+// skipped, as load always did. It runs once, at startup.
+func (m *debounceSrc) UnmarshalJSON(b []byte) error {
+	var raw map[string]debounceEntry
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	out := make(debounceSrc, len(raw))
+	for key, e := range raw {
+		cut := strings.LastIndexByte(key, '|')
+		if cut < 0 {
+			continue
+		}
+		tpl, err := strconv.ParseUint(key[cut+1:], 16, 64)
+		if err != nil {
+			continue
+		}
+		out[dbKey{src: key[:cut], tpl: tpl}] = e
+	}
+	*m = out
+	return nil
 }
 
 // load rebuilds the live windows from the saved state and returns the state it
@@ -120,13 +261,8 @@ func (p *prio) load(saved map[string]debounceSrc, now time.Time) map[string]debo
 			continue
 		}
 		for key, e := range m {
-			cut := strings.LastIndexByte(key, '|')
-			if cut < 0 {
-				continue
-			}
-			si, ok := srcIdx[key[:cut]]
-			tpl, err := strconv.ParseUint(key[cut+1:], 16, 64)
-			if !ok || err != nil || p.perSrc[si] >= maxDebounceKeys {
+			si, ok := srcIdx[key.src]
+			if !ok || p.perSrc[si] >= maxDebounceKeys {
 				continue
 			}
 			e.Ep, e.Last, e.Seen = min(e.Ep, n), min(e.Last, n), min(e.Seen, n)
@@ -137,7 +273,7 @@ func (p *prio) load(saved map[string]debounceSrc, now time.Time) map[string]debo
 				continue
 			}
 			ent := e
-			p.win[dkey{src: si, rule: ri, tpl: tpl}] = &ent
+			p.win[dkey{src: si, rule: ri, tpl: key.tpl}] = &ent
 			p.perSrc[si]++
 			if keep == nil {
 				keep = map[string]debounceSrc{}

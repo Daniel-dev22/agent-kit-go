@@ -2,9 +2,11 @@ package logtail
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -556,5 +558,179 @@ func TestPriorityAllocs(t *testing.T) {
 	rules := []PriorityRule{{Name: "any", Class: P3, Action: PriorityCollapse, Window: time.Minute}}
 	if n := run(t, rules); n != 0 {
 		t.Errorf("a held repeat allocates %v per line, want 0", n)
+	}
+}
+
+// oldEntry and oldState are the wire shape the previous encoder produced
+// (encoding/json over map[string]map[string]entry), the reference the
+// hand-written encoder must match byte for byte.
+type oldEntry struct {
+	Ep    int64  `json:"ep"`
+	Last  int64  `json:"last"`
+	Seen  int64  `json:"seen"`
+	Win   int64  `json:"win,omitempty"`
+	Held  uint64 `json:"held,omitempty"`
+	Since uint64 `json:"since,omitempty"`
+	Tpl   string `json:"tpl"`
+}
+
+type oldState struct {
+	Version  int                            `json:"version"`
+	Sources  map[string]srcState            `json:"sources"`
+	Debounce map[string]map[string]oldEntry `json:"debounce,omitempty"`
+}
+
+func wireFixture(tpls []string) (map[string]debounceSrc, map[string]map[string]oldEntry) {
+	nd, od := map[string]debounceSrc{}, map[string]map[string]oldEntry{}
+	i := 0
+	for _, rule := range []string{"r1", "rule<2>&"} {
+		nd[rule], od[rule] = debounceSrc{}, map[string]oldEntry{}
+		for _, src := range []string{"syslog", `kern|odd"name`, "auth"} {
+			for _, h := range []uint64{0, 9, 0x10, 0xff, 1 << 63, ^uint64(0)} {
+				e := debounceEntry{Ep: int64(i) + 1, Last: int64(i) * 7, Seen: -int64(i), Tpl: tpls[i%len(tpls)]}
+				if i%2 == 0 {
+					e.Win, e.Held = 1_800_000_000_000_000_000+int64(i), uint64(i)+1
+				}
+				if i%3 == 0 {
+					e.Since = uint64(i) + 2
+				}
+				nd[rule][dbKey{src: src, tpl: h}] = e
+				od[rule][src+"|"+strconv.FormatUint(h, 16)] = oldEntry(e)
+				i++
+			}
+		}
+	}
+	return nd, od
+}
+
+func TestPriorityWireShapeUnchanged(t *testing.T) {
+	valid := []string{"plain tpl", `quote " back \\ <b>&amp;`, "ctl \x01\x1f\n\r\t\b\f del\x7f", "uni \u00e9\u4e16 \u2028 \u2029", ""}
+	for name, tpls := range map[string][]string{"valid": valid, "invalid utf8": append([]string{"bad \xff\xfe utf8"}, valid...)} {
+		t.Run(name, func(t *testing.T) {
+			nd, od := wireFixture(tpls)
+			src := map[string]srcState{"syslog": {Path: "/var/log/syslog", Offset: 5}}
+			got, err := json.Marshal(stateFile{Version: 1, Sources: src, Debounce: nd})
+			if err != nil {
+				t.Fatal(err)
+			}
+			want, err := json.Marshal(oldState{Version: 1, Sources: src, Debounce: od})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatalf("encoders differ:\nnew %.300s\nold %.300s", got, want)
+			}
+			if name != "valid" {
+				return // an invalid byte decodes to U+FFFD, so it cannot round-trip
+			}
+			path := filepath.Join(t.TempDir(), "state.json")
+			if err := os.WriteFile(path, want, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			st, reset, err := loadState(path)
+			if err != nil || reset || !reflect.DeepEqual(st.Debounce, nd) {
+				t.Fatalf("an old-encoder file did not load back: reset=%v err=%v", reset, err)
+			}
+		})
+	}
+}
+
+func TestPriorityEvictionShrinksStateAtRuntime(t *testing.T) {
+	e := newPrioEnv(t, defaultRules(), nil)
+	lines := make([]string, 5000)
+	for i := range lines {
+		lines[i] = "app WARN " + uniqWord(i) + " failed"
+	}
+	e.feed(lines...)
+	st := e.tl.Stats()
+	if len(e.tl.pr.win) != maxDebounceKeys || st.PriorityOverflow != uint64(len(lines)-maxDebounceKeys) || st.LinesEmitted != 5000 {
+		t.Fatalf("tracked %d overflow %d emitted %d", len(e.tl.pr.win), st.PriorityOverflow, st.LinesEmitted)
+	}
+	big, err := os.Stat(e.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.clk.advance(1800 * time.Second)
+	if got := e.feed(); got != nil {
+		t.Fatalf("an ended episode with nothing held must not ship: %v", got)
+	}
+	small, err := os.Stat(e.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	disk, _, err := loadState(e.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(e.tl.pr.win) != 0 || e.tl.pr.perSrc[0] != 0 || len(e.tl.pr.dirty) != 0 || e.tl.state.Debounce != nil || disk.Debounce != nil || small.Size() >= big.Size()/10 {
+		t.Fatalf("not evicted: tracked %d perSrc %d dirty %d memory %d disk %d bytes %d -> %d",
+			len(e.tl.pr.win), e.tl.pr.perSrc[0], len(e.tl.pr.dirty), len(e.tl.state.Debounce), len(disk.Debounce), big.Size(), small.Size())
+	}
+	if got := e.feed(lines[0]); len(got) != 1 {
+		t.Fatal("after eviction the key starts a new episode and ships")
+	}
+}
+
+func TestPriorityMarkersAreBoundedPerPoll(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		keys int // per source, two sources
+		mut  func(*Config)
+		max  int
+	}{
+		{"2000 closes at once", 1000, nil, maxMarkersPerPoll}, // 1000 per source stays under maxDebounceKeys
+		{"under a rate cap", 300, func(c *Config) { c.RatePerSec, c.RateBurst = 1000, 100000 }, 7},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			kern := filepath.Join(t.TempDir(), "kern")
+			appendTo(t, kern, "init\n")
+			e := newPrioEnv(t, defaultRules(), func(cfg *Config) {
+				cfg.Sources = append(cfg.Sources, SourceConfig{Name: "kern", Path: kern})
+				if c.mut != nil {
+					c.mut(cfg)
+				}
+			})
+			e.feed()
+			var body strings.Builder
+			for i := 0; i < c.keys; i++ {
+				w := "app WARN " + uniqWord(i) + " failed\n"
+				body.WriteString(w + w)
+			}
+			appendTo(t, e.path, body.String())
+			appendTo(t, kern, body.String())
+			e.feed()
+			if st := e.tl.Stats(); st.PriorityCollapsed != uint64(2*c.keys) || len(e.tl.pr.win) != 2*c.keys {
+				t.Fatalf("setup: %+v tracked %d", st, len(e.tl.pr.win))
+			}
+			if c.mut != nil {
+				e.tl.f.normal.burst = 7 // the cap bites only now: ingest above needed every line admitted
+			}
+			e.clk.advance(61 * time.Second)
+			ids, total, polls := map[string]struct{}{}, uint64(0), 0
+			for {
+				_, ls := e.poll()
+				if ls == nil {
+					break
+				}
+				polls++
+				for _, l := range ls {
+					if !l.Marker {
+						t.Fatalf("a plain line %q in a marker poll", l.Text)
+					}
+					ids[l.ID()] = struct{}{}
+					total += uint64(l.Repeat)
+				}
+				if len(ls) > c.max {
+					t.Fatalf("poll %d carried %d markers, bound %d", polls, len(ls), c.max)
+				}
+				if err := e.tl.Ack(e.tl.out); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if len(ids) != 2*c.keys || total != uint64(2*c.keys) || polls < 2*c.keys/c.max {
+				t.Fatalf("markers %d (want %d) held counted %d polls %d", len(ids), 2*c.keys, total, polls)
+			}
+			t.Logf("%d markers over %d polls, bound %d", len(ids), polls, c.max)
+		})
 	}
 }
