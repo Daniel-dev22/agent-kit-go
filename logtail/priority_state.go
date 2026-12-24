@@ -260,9 +260,17 @@ type encRule struct {
 type debEnc struct {
 	rules []*encRule // sorted by name
 	n     int        // total fragment bytes
+	key   []byte     // scratch for the wire key
+	buf   []byte     // reused output buffer: the write completes before the next Ack reuses it
 }
 
 func wireKey(k dbKey) string { return k.src + "|" + strconv.FormatUint(k.tpl, 16) }
+
+// wire builds the key's wire string in the reusable scratch buffer (valid until the next call).
+func (c *debEnc) wire(k dbKey) string {
+	c.key = strconv.AppendUint(append(append(c.key[:0], k.src...), '|'), k.tpl, 16)
+	return unsafeString(c.key)
+}
 
 func (c *debEnc) rule(name string, create bool) (int, *encRule) {
 	i, ok := slices.BinarySearchFunc(c.rules, name, func(r *encRule, n string) int { return strings.Compare(r.name, n) })
@@ -277,17 +285,21 @@ func (c *debEnc) rule(name string, create bool) (int, *encRule) {
 	return i, r
 }
 
+// set encodes the entry into the key's cached fragment, reusing its slice. Only a key new to the cache allocates
+// (its wire string and fragment); an update of a cached key allocates nothing.
 func (c *debEnc) set(rule string, k dbKey, e *debounceEntry) {
 	_, r := c.rule(rule, true)
-	wire := wireKey(k)
-	frag := appendJSONString(make([]byte, 0, 192), wire)
-	frag = appendEntry(append(frag, ':'), *e)
-	i, ok := slices.BinarySearchFunc(r.items, wire, func(it encItem, w string) int { return strings.Compare(it.wire, w) })
+	w := c.wire(k)
+	i, ok := slices.BinarySearchFunc(r.items, w, func(it encItem, w string) int { return strings.Compare(it.wire, w) })
 	if ok {
-		c.n += len(frag) - len(r.items[i].frag)
-		r.items[i].frag = frag
+		it := &r.items[i]
+		old := len(it.frag)
+		it.frag = appendEntry(append(appendJSONString(it.frag[:0], w), ':'), *e)
+		c.n += len(it.frag) - old
 		return
 	}
+	wire := string(c.key)
+	frag := appendEntry(append(appendJSONString(make([]byte, 0, 192), wire), ':'), *e)
 	c.n += len(frag)
 	r.items = slices.Insert(r.items, i, encItem{wire: wire, frag: frag})
 }
@@ -297,8 +309,8 @@ func (c *debEnc) del(rule string, k dbKey) {
 	if r == nil {
 		return
 	}
-	wire := wireKey(k)
-	if i, ok := slices.BinarySearchFunc(r.items, wire, func(it encItem, w string) int { return strings.Compare(it.wire, w) }); ok {
+	w := c.wire(k)
+	if i, ok := slices.BinarySearchFunc(r.items, w, func(it encItem, w string) int { return strings.Compare(it.wire, w) }); ok {
 		c.n -= len(r.items[i].frag)
 		r.items = slices.Delete(r.items, i, i+1)
 	}
@@ -335,7 +347,7 @@ func (c *debEnc) splice(base []byte) []byte {
 	if len(c.rules) == 0 || len(base) == 0 || base[len(base)-1] != '}' {
 		return base
 	}
-	out := make([]byte, 0, len(base)+c.n+len(c.rules)*48+32)
+	out := slices.Grow(c.buf[:0], len(base)+c.n+len(c.rules)*48+32)
 	out = append(out, base[:len(base)-1]...)
 	out = append(out, `,"debounce":{`...)
 	for i, r := range c.rules {
@@ -352,7 +364,8 @@ func (c *debEnc) splice(base []byte) []byte {
 		}
 		out = append(out, '}')
 	}
-	return append(out, '}', '}')
+	c.buf = append(out, '}', '}')
+	return c.buf
 }
 
 // load rebuilds the live windows from the saved state and returns the state it

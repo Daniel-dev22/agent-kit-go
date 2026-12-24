@@ -24,8 +24,11 @@ func uniqWord(i int) string {
 // BenchmarkAckDebounce measures one Poll + Ack that touches ~5 of K tracked
 // keys, with the real durable state write. K = 1024 is the per-source cap (maxDebounceKeys).
 func BenchmarkAckDebounce(b *testing.B) {
-	for _, k := range []int{100, 500, 1024} {
-		b.Run(fmt.Sprintf("K=%d", k), func(b *testing.B) {
+	// perAck is the lines (distinct keys, so all dirty) one Ack carries: 5 is a quiet host, 100 is the otel-agent
+	// replay shape (283 held keys, 100 lines per Ack).
+	for _, c := range []struct{ k, perAck int }{{100, 5}, {500, 5}, {1024, 5}, {283, 100}} {
+		k, perAck := c.k, c.perAck
+		b.Run(fmt.Sprintf("K=%d/lines=%d", k, perAck), func(b *testing.B) {
 			dir := b.TempDir()
 			path, state := filepath.Join(dir, "syslog"), filepath.Join(dir, "state.json")
 			if err := os.WriteFile(path, []byte("init\n"), 0o644); err != nil {
@@ -74,8 +77,8 @@ func BenchmarkAckDebounce(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				for j := 0; j < 5; j++ {
-					if _, err := f.WriteString(lines[(i*5+j)%k]); err != nil {
+				for j := 0; j < perAck; j++ {
+					if _, err := f.WriteString(lines[(i*perAck+j)%k]); err != nil {
 						b.Fatal(err)
 					}
 				}
