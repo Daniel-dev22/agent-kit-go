@@ -156,13 +156,21 @@ func (t *Tailer) idleFlush(s *source, r *reader, size int64, b *Batch) {
 	r.carry = bytes.Clone(r.carry[k+1:])
 }
 
-// flushSkippedRecord emits the held head of an over-long record when its file is retired, and reports whether it did.
-func (t *Tailer) flushSkippedRecord(s *source, r *reader, b *Batch) bool {
-	if !r.skipRec {
+// flushFramedCarry is flushCarry for a framed source, and reports whether it handled the reader. A retired file's open
+// record (carry = [header, readOff), which ends in '\n' when the last line was complete) or the held head of an over-long
+// one is emitted through emitRecord, so it is trimmed, counted and bounded exactly like every other record.
+func (t *Tailer) flushFramedCarry(s *source, r *reader, b *Batch) bool {
+	if s.cfg.RecordStart == nil {
 		return false
 	}
-	t.emitRecord(s, r, r.pendStart, r.carry, true, b)
-	r.skipRec, r.carry, r.skipTail = false, nil, nil
+	if len(r.carry) > 0 {
+		rec := r.carry
+		if rec[len(rec)-1] == '\n' {
+			rec = rec[:len(rec)-1]
+		}
+		t.emitRecord(s, r, r.pendStart, rec, r.skipRec, b)
+	}
+	r.skipRec, r.skipTail, r.carry = false, nil, nil
 	r.pendStart = r.readOff
 	return true
 }

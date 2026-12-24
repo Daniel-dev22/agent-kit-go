@@ -951,7 +951,7 @@ func (t *Tailer) readReader(s *source, r *reader, budget *int64, b *Batch) (bool
 
 // flushCarry emits the partial last line of a file that will not grow.
 func (t *Tailer) flushCarry(s *source, r *reader, b *Batch) {
-	if t.flushSkippedRecord(s, r, b) {
+	if t.flushFramedCarry(s, r, b) {
 		return
 	}
 	if len(r.carry) == 0 && !r.skipping {
