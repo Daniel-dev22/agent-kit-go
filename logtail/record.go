@@ -71,12 +71,27 @@ func (t *Tailer) frameRecords(s *source, r *reader, buf []byte, base int64, b *B
 			break
 		}
 		line, long := t.headOf(trimCR(buf[pos : pos+i]))
+		if long {
+			t.stats.LongLines++
+		}
+		// An over-long line is handled the same whether it arrives whole inside one read or straddles several (a result
+		// that depended on read chunking would break restart equivalence): a header becomes a one-line truncated record
+		// and its body is dropped; an over-long continuation closes the open record truncated and is dropped itself.
 		switch {
 		case start(line):
 			if open {
 				t.emitRecord(s, r, base+int64(hdr), buf[hdr:pos-1], false, b)
+				open = false
 			}
-			open, hdr, r.discard = true, pos, false
+			if long {
+				t.emitRecord(s, r, base+int64(pos), line, true, b)
+				r.discard = true
+			} else {
+				open, hdr, r.discard = true, pos, false
+			}
+		case open && long:
+			t.emitRecord(s, r, base+int64(hdr), buf[hdr:pos-1], true, b)
+			open, r.discard = false, true
 		case open:
 			t.stats.RecordContinuations++
 		case r.discard:
