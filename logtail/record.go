@@ -58,8 +58,10 @@ func (t *Tailer) headOf(line []byte) ([]byte, bool) {
 // frameRecords classifies the complete lines in buf (buf[0] is at file offset base), emitting every CLOSED record, and
 // returns consumed (the cursor: the open record's header, or the end of the last complete line when none is open) and
 // tailStart (the end of the last complete line: where the partial last line begins). A record closes when the next start
-// line arrives, so the open one stays in carry until then (or until the idle flush or a retirement). When a record is
-// open buf[0] is its header and buf[:r.scanned] has already been classified.
+// line arrives, so the open one stays in carry until then (or until the idle flush, a retirement, or the record
+// crossing MaxRecordBytes: that closes it mid-buffer, truncated, and the lines after it are discarded and counted). An
+// open record is therefore never over the bound between reads. When a record is open buf[0] is its header and
+// buf[:r.scanned] has already been classified.
 func (t *Tailer) frameRecords(s *source, r *reader, buf []byte, base int64, b *Batch) (consumed, tailStart int) {
 	start := s.cfg.RecordStart
 	open, hdr, pos := r.open, 0, 0
@@ -103,6 +105,14 @@ func (t *Tailer) frameRecords(s *source, r *reader, buf []byte, base int64, b *B
 			t.stats.RecordOrphans++
 			t.emitRecord(s, r, base+int64(pos), line, long, b)
 		}
+		// The bound is measured on COMPLETE lines, after EVERY line, never once per buffer: the lines after the one that
+		// crosses it go to the discard span and are counted there however the bytes were split across reads (a count that
+		// depended on read chunking would differ between an uninterrupted run and a restart). The crossing line itself
+		// belongs to the emitted head (emitRecord cuts it at MaxRecordBytes and flags it Truncated).
+		if open && len(trimCR(buf[hdr:pos+i])) > t.cfg.MaxRecordBytes {
+			t.emitRecord(s, r, base+int64(hdr), buf[hdr:pos+i], false, b)
+			open, r.discard = false, true
+		}
 		pos += i + 1
 	}
 	r.open = open
@@ -130,13 +140,6 @@ func (t *Tailer) readFramed(s *source, r *reader, buf, chunk []byte, chunkBase, 
 	base := r.pendStart
 	consumed, tailStart := t.frameRecords(s, r, buf, base, b)
 	tail := buf[tailStart:]
-	if r.open && len(trimCR(buf[consumed:tailStart-1])) > t.cfg.MaxRecordBytes {
-		// The open record outgrew its bound, measured on COMPLETE lines only (a partial last line does not count): emit its
-		// head now, hold nothing, and drop the rest line by line until the next start line.
-		t.emitRecord(s, r, base+int64(consumed), buf[consumed:tailStart-1], false, b)
-		r.open, r.discard, r.scanned = false, true, 0
-		consumed = tailStart
-	}
 	if len(trimCR(tail)) > t.cfg.MaxLineBytes { // a pending "\r" is the line ending, not content: the line is as long whole as split
 		// An over-long line is still arriving. Its first MaxLineBytes decide whether it starts a record (one match per
 		// line, however many reads it straddles); it closes the open record first, so the head is all that is ever held.
