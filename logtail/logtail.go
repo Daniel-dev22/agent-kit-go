@@ -53,6 +53,10 @@ type SourceConfig struct {
 	// existing config is unchanged. It is ignored for a Security source, which
 	// is never floored.
 	MinSeverity Severity
+	// RecordStart opts the source into multi-line records: it reports whether a line (trailing '\r' trimmed) STARTS a
+	// record; every following line that does not belongs to that record (a traceback rides on its ERROR header). Nil, the
+	// zero value, keeps one Line per line, byte-identical to before. It must be cheap: it runs once per line.
+	RecordStart func(line []byte) bool
 }
 
 // Config configures a Tailer. Zero values take the documented defaults.
@@ -104,6 +108,12 @@ type Config struct {
 	// (logrotate's HUP) are still delivered. It ends early once the new file
 	// has data. Default 30 s.
 	RotateGrace time.Duration
+	// RecordIdle is how long an open multi-line record may sit with no new bytes before it is emitted (a quiet
+	// application's last traceback). Default 2 s. Only sources with RecordStart use it.
+	RecordIdle time.Duration
+	// MaxRecordBytes bounds a multi-line record: a longer one is emitted once, Truncated, and the rest is skipped up to
+	// the next start line. Default 256 KiB. Only sources with RecordStart use it.
+	MaxRecordBytes int
 
 	Now func() time.Time
 }
@@ -196,6 +206,14 @@ type Stats struct {
 	LongLines                            uint64
 	Redeliveries, StateWrites            uint64
 	StateWriteErrors, StateResets        uint64
+	// Multi-line sources only (SourceConfig.RecordStart). Records counts emitted records, RecordContinuations the lines
+	// joined onto an open record, RecordOrphans non-start lines with no open record (each emitted alone, never skipped),
+	// RecordIdleFlushes records closed by RecordIdle, RecordsTruncated records cut at MaxRecordBytes. On such a source
+	// LinesRead and LinesEmitted count records.
+	Records, RecordContinuations, RecordOrphans, RecordIdleFlushes, RecordsTruncated uint64
+	// RecordDiscardedLines counts complete lines dropped inside a discard span (the rest of a record that outgrew
+	// MaxRecordBytes, or the body of an over-long header): the only trace of that data beyond the head's Truncated flag.
+	RecordDiscardedLines uint64
 }
 
 type reader struct {
@@ -210,6 +228,14 @@ type reader struct {
 	pendStart int64
 	carry     []byte
 	skipping  bool
+	// Multi-line records (record.go). open: carry begins with an open record's header (pendStart is its offset) and
+	// carry[:scanned] has already been classified. discard: a record outgrew MaxRecordBytes, was emitted at the overflow,
+	// and its remaining lines are dropped (cursor advancing) until the next start line; it is persisted (srcState.Discard).
+	// longStart: the over-long line being skipped (skipping) matched RecordStart. lastData is when bytes last arrived, for
+	// the idle flush.
+	open, discard, longStart bool
+	scanned                  int
+	lastData                 time.Time
 	// tailLen/tailSum fingerprint the bytes ending at readOff, to notice a live
 	// file that was truncated and regrown between polls.
 	tailLen    int
@@ -223,6 +249,7 @@ func (r *reader) committed() int64 { return r.pendStart }
 
 func (r *reader) reset() {
 	r.readOff, r.pendStart, r.carry, r.skipping, r.tailLen = 0, 0, nil, false, 0
+	r.open, r.discard, r.longStart, r.scanned = false, false, false, 0
 }
 
 type source struct {
@@ -295,6 +322,12 @@ func New(cfg Config) (*Tailer, error) {
 	}
 	if cfg.RotateGrace <= 0 {
 		cfg.RotateGrace = 30 * time.Second
+	}
+	if cfg.RecordIdle <= 0 {
+		cfg.RecordIdle = defaultRecordIdle
+	}
+	if cfg.MaxRecordBytes <= 0 {
+		cfg.MaxRecordBytes = defaultMaxRecordBytes
 	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
@@ -566,7 +599,7 @@ func (t *Tailer) snapshot(s *source, r *reader, b *Batch) error {
 	pend := s.pending()
 	if cur, ok := t.state.Sources[s.cfg.Name]; ok && cur.Path == s.cfg.Path && !cur.Drained &&
 		cur.Dev == r.dev && cur.Inode == r.ino && cur.Offset == off && cur.Gen == r.gen &&
-		slices.Equal(cur.Pending, pend) {
+		cur.Discard == r.discard && slices.Equal(cur.Pending, pend) {
 		return nil
 	}
 	n, sum, read, err := readTail(r.f, off)
@@ -576,7 +609,7 @@ func (t *Tailer) snapshot(s *source, r *reader, b *Batch) error {
 	t.stats.TailBytesRead += uint64(read)
 	b.commits = append(b.commits, commit{name: s.cfg.Name, st: srcState{
 		Path: s.cfg.Path, Dev: r.dev, Inode: r.ino, Offset: off, TailLen: n, TailHash: sum,
-		Gen: r.gen, Pending: pend,
+		Gen: r.gen, Pending: pend, Discard: r.discard,
 	}})
 	return nil
 }
@@ -652,6 +685,9 @@ func (t *Tailer) openSource(s *source, now time.Time) error {
 			off = 0
 		}
 		live.readOff = t.capStart(f, off, size)
+		// The discard span is only meaningful at the exact cursor it was saved at: a truncation reset or a replay-cap skip
+		// lands somewhere else, where the next line starts a fresh classification.
+		live.discard = st.Discard && off == st.Offset && live.readOff == off
 	case st.Drained:
 		// The previous file was drained and had no successor: this one is new.
 		live.gen = s.nextGen(now)
@@ -710,7 +746,8 @@ func (t *Tailer) findRotated(s *source, dev, ino, gen uint64, verify *srcState, 
 					from = verify.Offset
 				}
 				off := t.capStart(f, from, fi.Size())
-				r := &reader{f: f, dev: d, ino: i, rotated: true, readOff: off, pendStart: off, lastGrowth: now, gen: gen}
+				r := &reader{f: f, dev: d, ino: i, rotated: true, readOff: off, pendStart: off, lastGrowth: now, gen: gen,
+					discard: verify != nil && verify.Discard && off == from}
 				t.setTail(r)
 				return r
 			}
@@ -847,10 +884,12 @@ func (t *Tailer) readReader(s *source, r *reader, budget *int64, b *Batch) (bool
 	case size < r.readOff:
 		// copytruncate: the file shrank under us, so start over from 0.
 		t.stats.Truncations++
+		t.flushFramedTruncation(s, r, b)
 		r.reset()
 	case size > r.readOff && !t.liveTailMatches(r):
 		// Truncated and regrown past our offset: what we hold is not this file.
 		t.stats.RotationGaps++
+		t.flushFramedTruncation(s, r, b)
 		r.reset()
 	}
 	n := size - r.readOff
@@ -858,6 +897,9 @@ func (t *Tailer) readReader(s *source, r *reader, budget *int64, b *Batch) (bool
 		n = *budget
 	}
 	if n <= 0 {
+		if s.cfg.RecordStart != nil {
+			t.idleFlush(s, r, size, b)
+		}
 		return r.readOff >= size, 0, nil
 	}
 	buf := make([]byte, len(r.carry)+int(n))
@@ -881,6 +923,9 @@ func (t *Tailer) readReader(s *source, r *reader, budget *int64, b *Batch) (bool
 		t.setTail(r)
 	}
 
+	if s.cfg.RecordStart != nil {
+		return t.readFramed(s, r, buf, chunk, chunkBase, size, nr, b)
+	}
 	if r.skipping {
 		i := bytes.IndexByte(chunk, '\n')
 		if i < 0 {
@@ -917,6 +962,9 @@ func (t *Tailer) readReader(s *source, r *reader, budget *int64, b *Batch) (bool
 
 // flushCarry emits the partial last line of a file that will not grow.
 func (t *Tailer) flushCarry(s *source, r *reader, b *Batch) {
+	if t.flushFramedCarry(s, r, b) {
+		return
+	}
 	if len(r.carry) == 0 && !r.skipping {
 		return
 	}
