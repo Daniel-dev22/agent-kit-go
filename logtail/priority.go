@@ -252,7 +252,7 @@ func (p *prio) suppress(t *Tailer, s *source, program string, sev Severity, key 
 }
 
 // open starts the episode for the candidate left by suppress. It is called only
-// for the non-Security line that was just queued, so a rate-dropped or
+// for the non-Security line that was just queued by the kit (not necessarily kept by a consumer), so a rate-dropped or
 // run-collapsed first line cannot open an episode for a later line. The
 // episode records the ID of that line, never its text.
 func (p *prio) open(t *Tailer, first *Line) {
@@ -286,12 +286,12 @@ func (p *prio) open(t *Tailer, first *Line) {
 // Poll in the same deterministic order; hits that arrive meanwhile keep adding
 // to its count.
 func (p *prio) tick(t *Tailer, b *Batch, now time.Time) {
+	n := now.UnixNano()
+	stepped := n < p.lastN
+	p.lastN = n // before the empty-table return, so a step back across an empty table is still seen
 	if len(p.win) == 0 {
 		return
 	}
-	n := now.UnixNano()
-	stepped := n < p.lastN
-	p.lastN = n
 	if n < p.next && !stepped {
 		return // nothing can be due yet: no per-key work
 	}
@@ -301,9 +301,10 @@ func (p *prio) tick(t *Tailer, b *Batch, now time.Time) {
 		p.scanned++
 		r := &p.rules[k.rule]
 		// A clock that stepped back leaves times in the future; clamp them or the window would stall.
-		e.Ep, e.Last, e.Seen = min(e.Ep, n), min(e.Last, n), min(e.Seen, n)
-		if e.Win > n {
-			e.Win = n
+		if e.Ep > n || e.Last > n || e.Seen > n || e.Win > n {
+			e.Ep, e.Last, e.Seen = min(e.Ep, n), min(e.Last, n), min(e.Seen, n)
+			e.Win = min(e.Win, n)
+			p.dirty[k] = struct{}{} // so the file stops carrying the future timestamps
 		}
 		d := dueKey{k: k, closed: e.Held > 0 && n-e.Win >= int64(r.Window), standing: e.standingDue(n, r)}
 		switch {
@@ -402,7 +403,8 @@ func (e *debounceEntry) nextDue(r *prioRule) int64 {
 }
 
 // marker builds "<head> (rule <name>, first <ID>)<tail>". The text carries the rule and the ID of the episode's
-// first shipped line, never any log text. A key loaded from an old file has no First and omits it.
+// first line the kit queued (a downstream consumer may still drop it, in which case the ID resolves to nothing),
+// never any log text. A key loaded from an old file has no First and omits it.
 func (p *prio) marker(k dkey, e *debounceEntry, n uint64, window int64, standing bool, head, tail string) Line {
 	r := p.rules[k.rule].Name
 	text := make([]byte, 0, len(head)+len(r)+len(e.First)+len(tail)+16)

@@ -18,7 +18,7 @@ type debounceEntry struct {
 	Win   int64  `json:"win,omitempty"`   // start of the open window, 0 when none
 	Held  uint64 `json:"held,omitempty"`  // hits held in the open window
 	Since uint64 `json:"since,omitempty"` // hits held since the last standing marker
-	// First is the ID of the episode's first shipped line (Line.ID()): a pointer into the log, never log text.
+	// First is the ID of the first line the kit queued for the episode (Line.ID()): a pointer into the log, never log text. A consumer may still drop that line, in which case the ID resolves to nothing.
 	// A file written before this field existed (it carried "tpl", which is ignored on load) has none.
 	First string `json:"first,omitempty"`
 }

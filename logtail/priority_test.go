@@ -965,3 +965,93 @@ func TestPriorityEncoderCacheMatchesJSON(t *testing.T) {
 		}
 	}
 }
+
+func TestPriorityTickClockStepAcrossEmptyTable(t *testing.T) {
+	e := newPrioEnv(t, defaultRules(), nil)
+	e.feed() // empty table at prioT0, lastN recorded
+	e.clk.advance(200 * time.Second)
+	e.feed(conn(1)) // an episode opens at T0+200
+	open := e.clk.now()
+	e.clk.advance(-50 * time.Second)
+	e.feed() // T0+150: a step back, the entry must be clamped
+	for _, w := range e.tl.pr.win {
+		if w.Ep > e.clk.now().UnixNano() || w.Seen > e.clk.now().UnixNano() {
+			t.Fatalf("not clamped: %+v (opened %v, now %v)", w, open, e.clk.now())
+		}
+	}
+	if len(e.tl.pr.win) != 1 {
+		t.Fatalf("windows %d", len(e.tl.pr.win))
+	}
+}
+
+func TestPriorityTickStepAcrossEmptyTableUpdatesLastN(t *testing.T) {
+	rules := defaultRules()
+	p, err := compilePriority(rules, []string{"syslog"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.tick(nil, nil, time.Unix(0, 200))
+	if p.lastN != 200 {
+		t.Fatalf("lastN %d: the empty-table return skipped it", p.lastN)
+	}
+}
+
+func TestPriorityClampMarksKeyDirty(t *testing.T) {
+	e := newPrioEnv(t, defaultRules(), nil)
+	e.feed(conn(1), conn(2))
+	for _, w := range e.tl.pr.win {
+		w.Seen = e.clk.now().UnixNano() + int64(time.Hour)
+	}
+	e.clk.advance(-time.Second)
+	b, _ := e.poll()
+	if b != nil {
+		t.Fatalf("unexpected batch")
+	}
+	// The poll with no lines committed the delta: the file no longer holds the future timestamp.
+	st, _, err := loadState(e.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ent := range st.Debounce["r"] {
+		if ent.Seen > e.clk.now().UnixNano() {
+			t.Fatalf("file keeps a future timestamp: %+v", ent)
+		}
+	}
+}
+
+func TestPriorityLegacyTplLeavesDiskAtStartup(t *testing.T) {
+	e := newPrioEnv(t, defaultRules(), nil)
+	e.feed(conn(1), conn(2))
+	raw, err := os.ReadFile(e.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := bytes.Replace(raw, []byte(`"first":`), []byte(`"tpl":"password=hunter2","first":`), 1)
+	if bytes.Equal(legacy, raw) {
+		t.Fatal("fixture not rewritten")
+	}
+	if err := os.WriteFile(e.state, legacy, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	before, _, _ := loadState(e.state)
+	e.reopen()
+	if got := e.feed(); got != nil { // an idle source: no commit from Poll
+		t.Fatalf("idle poll shipped %v", got)
+	}
+	disk, err := os.ReadFile(e.state)
+	if err != nil || bytes.Contains(disk, []byte(`"tpl"`)) || bytes.Contains(disk, []byte("hunter2")) {
+		t.Fatalf("legacy text still on disk: %s err %v", disk, err)
+	}
+	after, _, _ := loadState(e.state)
+	if !reflect.DeepEqual(before.Sources, after.Sources) || !reflect.DeepEqual(before.Debounce, after.Debounce) {
+		t.Fatalf("cursors or windows changed:\n%+v\n%+v", before, after)
+	}
+	if st := e.tl.Stats(); st.StateWrites == 0 || st.StateWriteErrors != 0 {
+		t.Fatalf("stats %+v", st)
+	}
+	// No saved debounce section: no write at startup.
+	e2 := newPrioEnv(t, defaultRules(), nil)
+	if st := e2.tl.Stats(); st.StateWrites > 1 {
+		t.Fatalf("wrote with nothing saved: %+v", st)
+	}
+}

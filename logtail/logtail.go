@@ -145,7 +145,9 @@ type Line struct {
 
 	// Marker marks a synthetic line the priority table made: `collapsed N`,
 	// `dropped N` or a standing re-announcement. Repeat carries N, Text the
-	// message and the template. A marker has no file identity (Dev, Inode and
+	// message: the rule and the ID of the first line the kit queued for the
+	// episode (a downstream consumer may still drop that line, in which case the
+	// ID resolves to nothing), never any log text. A marker has no file identity (Dev, Inode and
 	// Offset are 0) and is not counted in Stats.LinesRead.
 	Marker         bool
 	MarkerRule     string
@@ -178,7 +180,8 @@ func (l Line) ID() string {
 // markerID is "m-<source>-<rule>-<template hex>-<window unix>", plus "-s" for a
 // standing marker. The "m-" prefix cannot occur in the hex dev-inode format,
 // and the window start is persisted, so a re-evaluation after a crash yields
-// the same ID.
+// the same ID. It carries no line ID, so it never depends on a queued line
+// that a consumer may drop.
 func (l Line) markerID() string {
 	b := append([]byte("m-"), l.Source...)
 	b = append(b, '-')
@@ -438,6 +441,19 @@ func New(cfg Config) (*Tailer, error) {
 	t.state = st
 	if reset {
 		t.stats.StateResets++
+	}
+	if len(saved) > 0 {
+		// Rewrite once so a state file from before windows held no raw text (legacy "tpl" bytes) leaves the disk even
+		// on a quiet source that commits nothing. A failed write is counted, never fatal: startup must not depend on it.
+		var enc *debEnc
+		if t.pr != nil {
+			enc = &t.pr.enc
+		}
+		if err := writeStateEnc(cfg.StatePath, st, enc); err != nil {
+			t.stats.StateWriteErrors++
+		} else {
+			t.stats.StateWrites++
+		}
 	}
 	return t, nil
 }
