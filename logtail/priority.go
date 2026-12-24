@@ -2,8 +2,8 @@ package logtail
 
 import (
 	"cmp"
-	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -53,11 +53,12 @@ const (
 	// still-recurring one is re-announced.
 	defaultReemit = 1800 * time.Second
 	// maxDebounceKeys bounds the keys tracked per source. Sized from the replay of a real system_monitor log (283
-	// keys, 75 KB of state at about 264 B per key, rewritten whole on every Ack): 1024 is 3.6x that corpus and
-	// caps the state file near 270 KB. A key over the cap ships its line and is counted in PriorityOverflow.
+	// keys): 1024 is 3.6x that corpus. A key over the cap ships its line and is counted in PriorityOverflow.
+	// State holds no log text (an entry is about 170 B), so the cap bounds the file near 175 KB.
 	maxDebounceKeys = 1024
-	// maxTplText bounds the template text kept per key (state size and marker text).
-	maxTplText = 256
+	// minWindow and maxReemit bound a Collapse/Drop rule's cadence.
+	minWindow = time.Second
+	maxReemit = 24 * time.Hour
 )
 
 // PriorityRule is one row of the shipper-side priority/debounce table. The
@@ -112,6 +113,12 @@ type prio struct {
 	perSrc   []int
 	buf      []byte
 	cand     pendingKey
+	enc      debEnc
+	// next is the earliest instant a key can be due; tick skips the key scan before it. lastN is the clock at the
+	// previous tick: a clock that stepped back forces a scan so the clamp runs. scanned counts keys examined by
+	// scans (tests assert it does not move between due times).
+	next, lastN int64
+	scanned     uint64
 }
 
 func compilePriority(rules []PriorityRule, srcNames []string) (*prio, error) {
@@ -127,8 +134,8 @@ func compilePriority(rules []PriorityRule, srcNames []string) (*prio, error) {
 	}
 	seen := make(map[string]struct{}, len(rules))
 	for _, r := range rules {
-		if r.Name == "" {
-			return nil, errors.New("logtail: a priority rule needs a Name")
+		if !validRuleName(r.Name) {
+			return nil, fmt.Errorf("logtail: priority rule name %q must match [a-z0-9_]{1,32}", r.Name)
 		}
 		if _, dup := seen[r.Name]; dup {
 			return nil, fmt.Errorf("logtail: duplicate priority rule name %q", r.Name)
@@ -140,15 +147,21 @@ func compilePriority(rules []PriorityRule, srcNames []string) (*prio, error) {
 		if r.MaxSev != SevUnknown && r.MinSev > r.MaxSev {
 			return nil, fmt.Errorf("logtail: priority rule %q has MinSev above MaxSev", r.Name)
 		}
+		if r.Action == PriorityKeep && (r.Window != 0 || r.Reemit != 0) {
+			return nil, fmt.Errorf("logtail: priority rule %q keeps lines, so Window and Reemit must be unset", r.Name)
+		}
 		if r.Reemit <= 0 {
 			r.Reemit = defaultReemit
 		}
 		if r.Action != PriorityKeep {
-			if r.Window <= 0 {
-				return nil, fmt.Errorf("logtail: priority rule %q needs a Window", r.Name)
+			if r.Window < minWindow {
+				return nil, fmt.Errorf("logtail: priority rule %q needs a Window of at least %s", r.Name, minWindow)
 			}
 			if r.Reemit < r.Window {
 				return nil, fmt.Errorf("logtail: priority rule %q has Reemit below Window", r.Name)
+			}
+			if r.Reemit > maxReemit {
+				return nil, fmt.Errorf("logtail: priority rule %q has Reemit above %s", r.Name, maxReemit)
 			}
 		}
 		c := prioRule{PriorityRule: r, maxSev: r.MaxSev, className: r.Class.String()}
@@ -161,6 +174,19 @@ func compilePriority(rules []PriorityRule, srcNames []string) (*prio, error) {
 		p.rules = append(p.rules, c)
 	}
 	return p, nil
+}
+
+// validRuleName is ^[a-z0-9_]{1,32}$: the name lands in marker IDs, which are split on '-', and in state keys.
+func validRuleName(n string) bool {
+	if len(n) == 0 || len(n) > 32 {
+		return false
+	}
+	for i := 0; i < len(n); i++ {
+		if c := n[i]; c != '_' && (c < '0' || c > '9') && (c < 'a' || c > 'z') {
+			return false
+		}
+	}
+	return true
 }
 
 // resolve returns the first matching rule, or -1. It allocates nothing.
@@ -214,6 +240,7 @@ func (p *prio) suppress(t *Tailer, s *source, program string, sev Severity, key 
 	e.Since++
 	e.Seen = max(e.Seen, n)
 	p.dirty[k] = struct{}{}
+	p.next = min(p.next, e.nextDue(r))
 	t.stats.PriorityByClass[r.className]++
 	if r.Action == PriorityCollapse {
 		t.stats.PriorityCollapsed++
@@ -225,9 +252,10 @@ func (p *prio) suppress(t *Tailer, s *source, program string, sev Severity, key 
 }
 
 // open starts the episode for the candidate left by suppress. It is called only
-// after the line passed the rate cap, so a rate-dropped first line cannot hide
-// its repeats.
-func (p *prio) open(t *Tailer) {
+// for the non-Security line that was just queued, so a rate-dropped or
+// run-collapsed first line cannot open an episode for a later line. The
+// episode records the ID of that line, never its text.
+func (p *prio) open(t *Tailer, first *Line) {
 	if !p.cand.valid {
 		return
 	}
@@ -238,13 +266,11 @@ func (p *prio) open(t *Tailer) {
 		return
 	}
 	n := t.now.UnixNano()
-	tpl := p.buf
-	if len(tpl) > maxTplText {
-		tpl = tpl[:maxTplText]
-	}
-	p.win[k] = &debounceEntry{Ep: n, Last: n, Seen: n, Tpl: string(tpl)}
+	e := &debounceEntry{Ep: n, Last: n, Seen: n, First: first.ID()}
+	p.win[k] = e
 	p.perSrc[k.src]++
 	p.dirty[k] = struct{}{}
+	p.next = min(p.next, e.nextDue(&p.rules[k.rule]))
 }
 
 // tick closes windows on the Poll clock, so a quiet source still flushes its
@@ -264,17 +290,32 @@ func (p *prio) tick(t *Tailer, b *Batch, now time.Time) {
 		return
 	}
 	n := now.UnixNano()
+	stepped := n < p.lastN
+	p.lastN = n
+	if n < p.next && !stepped {
+		return // nothing can be due yet: no per-key work
+	}
 	var due []dueKey
+	next := int64(math.MaxInt64)
 	for k, e := range p.win {
+		p.scanned++
 		r := &p.rules[k.rule]
+		// A clock that stepped back leaves times in the future; clamp them or the window would stall.
+		e.Ep, e.Last, e.Seen = min(e.Ep, n), min(e.Last, n), min(e.Seen, n)
+		if e.Win > n {
+			e.Win = n
+		}
 		d := dueKey{k: k, closed: e.Held > 0 && n-e.Win >= int64(r.Window), standing: e.standingDue(n, r)}
 		switch {
 		case d.closed || d.standing:
 			due = append(due, d)
 		case e.Held == 0 && n-e.Seen >= int64(r.Reemit):
 			p.evict(k)
+		default:
+			next = min(next, e.nextDue(r))
 		}
 	}
+	p.next = next
 	if len(due) == 0 {
 		return
 	}
@@ -290,15 +331,16 @@ func (p *prio) tick(t *Tailer, b *Batch, now time.Time) {
 			if r.Action == PriorityDrop {
 				verb = "dropped"
 			}
-			b.Lines = append(b.Lines, p.marker(d.k, e, e.Held, e.Win/int64(time.Second), false,
-				verb+" "+strconv.FormatUint(e.Held, 10)))
+			b.Lines = append(b.Lines, p.marker(d.k, e, e.Held, e.Win/int64(time.Second), false, verb+" "+strconv.FormatUint(e.Held, 10), ""))
 			e.Held, e.Win = 0, 0
 			p.dirty[d.k] = struct{}{}
 			shipped++
 		}
 		if d.standing && shipped < budget {
-			b.Lines = append(b.Lines, p.marker(d.k, e, e.Since, n/int64(time.Second), true,
-				"still held, held for "+fmtHeld(time.Duration(n-e.Ep))))
+			// An announcement, so Repeat is 1: the hits since the last standing marker are already inside the
+			// collapsed/dropped markers.
+			b.Lines = append(b.Lines, p.marker(d.k, e, 1, n/int64(time.Second), true, "still held",
+				", held for "+fmtHeld(time.Duration(n-e.Ep))))
 			e.Last, e.Since = n, 0
 			t.stats.PriorityStanding++
 			p.dirty[d.k] = struct{}{}
@@ -306,13 +348,15 @@ func (p *prio) tick(t *Tailer, b *Batch, now time.Time) {
 		}
 		if e.Held == 0 && n-e.Seen >= int64(r.Reemit) && !e.standingDue(n, r) {
 			p.evict(d.k)
+			continue
 		}
+		p.next = min(p.next, e.nextDue(r)) // a key whose marker did not fit stays due now
 	}
 	t.stats.PriorityMarkers += uint64(shipped)
 }
 
 // maxMarkersPerPoll bounds the markers one Poll adds to a batch. A marker is
-// well under 1 KiB (its text is capped at maxTplText plus a short head), so a
+// well under 1 KiB (a rule name, an ID and a short head), so a
 // full Poll adds well under 256 KiB, inside the 1 MiB a source may read per Poll.
 const maxMarkersPerPoll = 256
 
@@ -343,9 +387,32 @@ func (p *prio) evict(k dkey) {
 	p.dirty[k] = struct{}{}
 }
 
-func (p *prio) marker(k dkey, e *debounceEntry, n uint64, window int64, standing bool, head string) Line {
+func (e *debounceEntry) nextDue(r *prioRule) int64 {
+	d := int64(math.MaxInt64)
+	if e.Held > 0 {
+		d = e.Win + int64(r.Window)
+	}
+	if e.Seen > e.Last {
+		d = min(d, e.Last+int64(r.Reemit))
+	}
+	if e.Held == 0 {
+		d = min(d, e.Seen+int64(r.Reemit))
+	}
+	return d
+}
+
+// marker builds "<head> (rule <name>, first <ID>)<tail>". The text carries the rule and the ID of the episode's
+// first shipped line, never any log text. A key loaded from an old file has no First and omits it.
+func (p *prio) marker(k dkey, e *debounceEntry, n uint64, window int64, standing bool, head, tail string) Line {
+	r := p.rules[k.rule].Name
+	text := make([]byte, 0, len(head)+len(r)+len(e.First)+len(tail)+16)
+	text = append(append(append(text, head...), " (rule "...), r...)
+	if e.First != "" {
+		text = append(append(text, ", first "...), e.First...)
+	}
+	text = append(append(text, ')'), tail...)
 	return Line{
-		Source: p.srcNames[k.src], Text: []byte(head + ": " + e.Tpl), Repeat: uint32(min(n, 1<<32-1)),
+		Source: p.srcNames[k.src], Text: text, Repeat: uint32(min(n, 1<<32-1)),
 		Marker: true, MarkerRule: p.rules[k.rule].Name, MarkerTpl: k.tpl, MarkerWindow: window,
 		MarkerStanding: standing,
 	}

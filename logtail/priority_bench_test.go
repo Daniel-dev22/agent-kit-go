@@ -87,6 +87,7 @@ func BenchmarkAckDebounce(b *testing.B) {
 				b.Fatal(err)
 			}
 			b.ReportMetric(float64(fi.Size()), "state-bytes")
+			b.ReportMetric(float64(fi.Size())/float64(k), "state-B/key")
 		})
 	}
 }

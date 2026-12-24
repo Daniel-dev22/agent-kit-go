@@ -18,7 +18,9 @@ type debounceEntry struct {
 	Win   int64  `json:"win,omitempty"`   // start of the open window, 0 when none
 	Held  uint64 `json:"held,omitempty"`  // hits held in the open window
 	Since uint64 `json:"since,omitempty"` // hits held since the last standing marker
-	Tpl   string `json:"tpl"`
+	// First is the ID of the episode's first shipped line (Line.ID()): a pointer into the log, never log text.
+	// A file written before this field existed (it carried "tpl", which is ignored on load) has none.
+	First string `json:"first,omitempty"`
 }
 
 // dbKey is one key of a rule: the source and the template hash. It is a struct,
@@ -156,8 +158,10 @@ func appendEntry(out []byte, e debounceEntry) []byte {
 		out = append(out, `,"since":`...)
 		out = strconv.AppendUint(out, e.Since, 10)
 	}
-	out = append(out, `,"tpl":`...)
-	out = appendJSONString(out, e.Tpl)
+	if e.First != "" {
+		out = append(out, `,"first":`...)
+		out = appendJSONString(out, e.First)
+	}
 	return append(out, '}')
 }
 
@@ -240,6 +244,117 @@ func (m *debounceSrc) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
+// encItem is one key's encoded `"<wire key>":{entry}` fragment.
+type encItem struct {
+	wire string
+	frag []byte
+}
+
+type encRule struct {
+	name  string
+	items []encItem // sorted by wire key, as encoding/json sorts map keys
+}
+
+// debEnc caches the encoded debounce section per key so an Ack re-encodes only its delta. Rules and keys are kept
+// sorted, so splice is a concatenation whose bytes equal json.Marshal of the same map.
+type debEnc struct {
+	rules []*encRule // sorted by name
+	n     int        // total fragment bytes
+}
+
+func wireKey(k dbKey) string { return k.src + "|" + strconv.FormatUint(k.tpl, 16) }
+
+func (c *debEnc) rule(name string, create bool) (int, *encRule) {
+	i, ok := slices.BinarySearchFunc(c.rules, name, func(r *encRule, n string) int { return strings.Compare(r.name, n) })
+	if ok {
+		return i, c.rules[i]
+	}
+	if !create {
+		return i, nil
+	}
+	r := &encRule{name: name}
+	c.rules = slices.Insert(c.rules, i, r)
+	return i, r
+}
+
+func (c *debEnc) set(rule string, k dbKey, e *debounceEntry) {
+	_, r := c.rule(rule, true)
+	wire := wireKey(k)
+	frag := appendJSONString(make([]byte, 0, 192), wire)
+	frag = appendEntry(append(frag, ':'), *e)
+	i, ok := slices.BinarySearchFunc(r.items, wire, func(it encItem, w string) int { return strings.Compare(it.wire, w) })
+	if ok {
+		c.n += len(frag) - len(r.items[i].frag)
+		r.items[i].frag = frag
+		return
+	}
+	c.n += len(frag)
+	r.items = slices.Insert(r.items, i, encItem{wire: wire, frag: frag})
+}
+
+func (c *debEnc) del(rule string, k dbKey) {
+	ri, r := c.rule(rule, false)
+	if r == nil {
+		return
+	}
+	wire := wireKey(k)
+	if i, ok := slices.BinarySearchFunc(r.items, wire, func(it encItem, w string) int { return strings.Compare(it.wire, w) }); ok {
+		c.n -= len(r.items[i].frag)
+		r.items = slices.Delete(r.items, i, i+1)
+	}
+	if len(r.items) == 0 {
+		c.rules = slices.Delete(c.rules, ri, ri+1)
+	}
+}
+
+// apply folds a Poll's deltas in. Idempotent, like applyDebounce.
+func (c *debEnc) apply(deb []debDelta) {
+	for i := range deb {
+		d := &deb[i]
+		if d.del {
+			c.del(d.rule, d.key)
+		} else {
+			c.set(d.rule, d.key, &d.e)
+		}
+	}
+}
+
+// seed rebuilds the cache from a loaded state.
+func (c *debEnc) seed(m map[string]debounceSrc) {
+	*c = debEnc{}
+	for rule, keys := range m {
+		for k, e := range keys {
+			c.set(rule, k, &e)
+		}
+	}
+}
+
+// splice turns the marshalled state (no debounce section) into the full file: the cached section is appended
+// before the closing brace, the position the struct field has, so the bytes match json.Marshal.
+func (c *debEnc) splice(base []byte) []byte {
+	if len(c.rules) == 0 || len(base) == 0 || base[len(base)-1] != '}' {
+		return base
+	}
+	out := make([]byte, 0, len(base)+c.n+len(c.rules)*48+32)
+	out = append(out, base[:len(base)-1]...)
+	out = append(out, `,"debounce":{`...)
+	for i, r := range c.rules {
+		if i > 0 {
+			out = append(out, ',')
+		}
+		out = appendJSONString(out, r.name)
+		out = append(out, ':', '{')
+		for j := range r.items {
+			if j > 0 {
+				out = append(out, ',')
+			}
+			out = append(out, r.items[j].frag...)
+		}
+		out = append(out, '}')
+	}
+	return append(out, '}', '}')
+}
+
 // load rebuilds the live windows from the saved state and returns the state it
 // kept. Entries of a rule or source that no longer exists, entries idle past
 // twice the rule's Reemit, and keys beyond the per-source cap are dropped;
@@ -269,7 +384,9 @@ func (p *prio) load(saved map[string]debounceSrc, now time.Time) map[string]debo
 			if e.Win > n {
 				e.Win = n
 			}
-			if n-e.Seen > 2*int64(p.rules[ri].Reemit) {
+			// Only a key with nothing owed expires: held hits and unannounced standing hits stay until
+			// tick ships their marker.
+			if e.Held == 0 && e.Since == 0 && n-e.Seen > 2*int64(p.rules[ri].Reemit) {
 				continue
 			}
 			ent := e
@@ -284,5 +401,6 @@ func (p *prio) load(saved map[string]debounceSrc, now time.Time) map[string]debo
 			keep[rname][key] = e
 		}
 	}
+	p.enc.seed(keep)
 	return keep
 }

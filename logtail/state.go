@@ -72,11 +72,25 @@ func loadState(path string) (st stateFile, reset bool, err error) {
 	if err != nil {
 		return st, false, err
 	}
-	var in stateFile
+	// The windows are decoded on their own: a damaged debounce section resets only the windows, never the
+	// source cursors (a lost cursor is a re-read or a gap, a lost window is one extra shipped line).
+	var in struct {
+		Version  int                 `json:"version"`
+		Sources  map[string]srcState `json:"sources"`
+		Debounce json.RawMessage     `json:"debounce"`
+	}
 	if json.Unmarshal(raw, &in) != nil || in.Version != stateVersion || in.Sources == nil {
 		return st, true, nil
 	}
-	return in, false, nil
+	st.Sources = in.Sources
+	if len(in.Debounce) > 0 {
+		var deb map[string]debounceSrc
+		if json.Unmarshal(in.Debounce, &deb) != nil {
+			return st, true, nil
+		}
+		st.Debounce = deb
+	}
+	return st, false, nil
 }
 
 // cloneWith returns a copy of the state with the given source cursors applied.
@@ -93,8 +107,22 @@ func (s stateFile) cloneWith(commits []commit) stateFile {
 	return out
 }
 
-func writeState(path string, st stateFile) error {
-	raw, err := json.Marshal(st)
+func writeState(path string, st stateFile) error { return writeStateEnc(path, st, nil) }
+
+// writeStateEnc writes the state. With enc, the debounce section is concatenated from the cached per-key
+// encodings (the bytes encoding/json writes for st.Debounce) instead of being re-encoded and re-validated whole.
+func writeStateEnc(path string, st stateFile, enc *debEnc) error {
+	var raw []byte
+	var err error
+	if enc == nil {
+		raw, err = json.Marshal(st)
+	} else {
+		st.Debounce = nil
+		raw, err = json.Marshal(st)
+		if err == nil {
+			raw = enc.splice(raw)
+		}
+	}
 	if err != nil {
 		return err
 	}

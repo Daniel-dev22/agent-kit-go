@@ -575,7 +575,14 @@ func (t *Tailer) commitLocked(cs []commit, deb []debDelta) error {
 	}
 	next := t.state.cloneWith(cs)
 	next.Debounce = applyDebounce(t.state.Debounce, deb)
-	if err := writeState(t.cfg.StatePath, next); err != nil {
+	var enc *debEnc
+	if t.pr != nil {
+		// The encoded windows are cached per key: an Ack re-encodes only the changed keys and concatenates.
+		// Applying a delta twice is idempotent, so a failed write below is simply re-sent by the next Poll.
+		enc = &t.pr.enc
+		enc.apply(deb)
+	}
+	if err := writeStateEnc(t.cfg.StatePath, next, enc); err != nil {
 		t.stats.StateWriteErrors++
 		return fmt.Errorf("logtail: write state: %w", err)
 	}
@@ -1062,6 +1069,9 @@ func (t *Tailer) drop(src, reason string) {
 // reason and by source.
 func (t *Tailer) emit(s *source, r *reader, off int64, line []byte, truncated bool, b *Batch) {
 	t.stats.LinesRead++
+	if t.pr != nil {
+		t.pr.cand.valid = false // a candidate never outlives its own line
+	}
 	info, v := t.f.admit(s.cfg, line)
 	switch v {
 	case dropProgram:
@@ -1099,7 +1109,9 @@ func (t *Tailer) emit(s *source, r *reader, off int64, line []byte, truncated bo
 	s.runIdx, s.runKey = len(b.Lines)-1, info.Key
 	t.stats.LinesEmitted++
 	if t.pr != nil {
-		t.pr.open(t) // the line was queued: only now does its episode start
+		if !s.cfg.Security {
+			t.pr.open(t, &b.Lines[len(b.Lines)-1]) // the line was queued: only now does its episode start
+		}
 	}
 	// Counted here, where the line is actually kept: a below-floor line that the repeat collapse or the rate cap
 	// then drops is counted by Collapsed or DroppedRate, never as a bypass too.

@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -176,6 +178,13 @@ func TestPriorityRuleValidation(t *testing.T) {
 		"reemit<window":  {{Name: "a", Action: PriorityDrop, Window: time.Hour, Reemit: time.Minute}},
 		"sev range":      {{Name: "a", MinSev: SevErr, MaxSev: SevInfo}},
 		"bad action":     {{Name: "a", Action: 9}},
+		"upper name":     {{Name: "Abc"}},
+		"dash name":      {{Name: "a-b"}},
+		"long name":      {{Name: strings.Repeat("a", 33)}},
+		"window<1s":      {{Name: "a", Action: PriorityCollapse, Window: 999 * time.Millisecond}},
+		"reemit>24h":     {{Name: "a", Action: PriorityCollapse, Window: time.Minute, Reemit: 24*time.Hour + time.Second}},
+		"keep window":    {{Name: "a", Window: time.Minute}},
+		"keep reemit":    {{Name: "a", Reemit: time.Minute}},
 	} {
 		if _, err := compilePriority(rules, []string{"s"}); err == nil {
 			t.Errorf("%s: want an error", name)
@@ -202,7 +211,7 @@ func TestPriorityCollapseWindowMarker(t *testing.T) {
 		t.Fatalf("want exactly one marker, got %d plain %d markers", len(plain), len(markers))
 	}
 	m := markers[0]
-	if m.Repeat != 4 || !strings.HasPrefix(string(m.Text), "collapsed 4: ") || m.MarkerRule != "r" || m.Source != "syslog" {
+	if m.Repeat != 4 || !strings.HasPrefix(string(m.Text), "collapsed 4 (rule r, first ") || m.MarkerRule != "r" || m.Source != "syslog" {
 		t.Fatalf("marker %+v text %q", m, m.Text)
 	}
 	if id := m.ID(); !strings.HasPrefix(id, "m-syslog-r-") || !strings.HasSuffix(id, "-"+strconv.FormatInt(prioT0.Unix(), 10)) {
@@ -241,7 +250,7 @@ func TestPriorityDropWindowMarker(t *testing.T) {
 	}
 	e.clk.advance(31 * time.Second)
 	_, markers := split(e.feed())
-	if len(markers) != 1 || markers[0].Repeat != 2 || !strings.HasPrefix(string(markers[0].Text), "dropped 2: ") {
+	if len(markers) != 1 || markers[0].Repeat != 2 || !strings.HasPrefix(string(markers[0].Text), "dropped 2 (rule d, first ") {
 		t.Fatalf("markers %+v", markers)
 	}
 }
@@ -284,7 +293,7 @@ func TestPriorityStandingReemitAndNoFlap(t *testing.T) {
 		}
 		e.clk.advance(100 * time.Second)
 	}
-	if plain != 1 || standing != 1 || !strings.HasPrefix(text, "still held, held for 30m00s: ") {
+	if plain != 1 || standing != 1 || !strings.HasPrefix(text, "still held (rule r, first ") || !strings.HasSuffix(text, "), held for 30m00s") {
 		t.Fatalf("plain %d standing %d text %q", plain, standing, text)
 	}
 	if st := e.tl.Stats(); st.PriorityStanding != 1 {
@@ -420,7 +429,7 @@ func TestPriorityFutureTimestampsClampedAndIdleExpired(t *testing.T) {
 		if i == 0 { // an hour ahead: the clock stepped back
 			ent.Ep, ent.Last, ent.Seen, ent.Win = now+3.6e12, now+3.6e12, now+3.6e12, now+3.6e12
 		} else { // idle past twice Reemit
-			ent.Seen = now - int64(4000*time.Second)
+			ent.Seen, ent.Held, ent.Since, ent.Win = now-int64(4000*time.Second), 0, 0, 0 // nothing owed: expires
 		}
 		st.Debounce["r"][k] = ent
 		i++
@@ -571,7 +580,7 @@ type oldEntry struct {
 	Win   int64  `json:"win,omitempty"`
 	Held  uint64 `json:"held,omitempty"`
 	Since uint64 `json:"since,omitempty"`
-	Tpl   string `json:"tpl"`
+	First string `json:"first,omitempty"`
 }
 
 type oldState struct {
@@ -587,7 +596,7 @@ func wireFixture(tpls []string) (map[string]debounceSrc, map[string]map[string]o
 		nd[rule], od[rule] = debounceSrc{}, map[string]oldEntry{}
 		for _, src := range []string{"syslog", `kern|odd"name`, "auth"} {
 			for _, h := range []uint64{0, 9, 0x10, 0xff, 1 << 63, ^uint64(0)} {
-				e := debounceEntry{Ep: int64(i) + 1, Last: int64(i) * 7, Seen: -int64(i), Tpl: tpls[i%len(tpls)]}
+				e := debounceEntry{Ep: int64(i) + 1, Last: int64(i) * 7, Seen: -int64(i), First: tpls[i%len(tpls)]}
 				if i%2 == 0 {
 					e.Win, e.Held = 1_800_000_000_000_000_000+int64(i), uint64(i)+1
 				}
@@ -732,5 +741,227 @@ func TestPriorityMarkersAreBoundedPerPoll(t *testing.T) {
 			}
 			t.Logf("%d markers over %d polls, bound %d", len(ids), polls, c.max)
 		})
+	}
+}
+
+const (
+	secretPEM  = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj"
+	secretPass = "hunter2"
+)
+
+var markerRe = regexp.MustCompile(`^((collapsed|dropped) [0-9]+ \(rule [a-z0-9_]{1,32}(, first [0-9a-f-]+)?\)|still held \(rule [a-z0-9_]{1,32}(, first [0-9a-f-]+)?\), held for [0-9hms]+)$`)
+
+// TestPriorityNoRawTextInStateOrMarkers proves a secret in a held line reaches neither the state file nor a marker.
+func TestPriorityNoRawTextInStateOrMarkers(t *testing.T) {
+	for _, action := range []PriorityAction{PriorityCollapse, PriorityDrop} {
+		t.Run(fmt.Sprint(action), func(t *testing.T) {
+			rules := []PriorityRule{{Name: "r", Logger: "app", Class: P2, Action: action, Window: 60 * time.Second}}
+			e := newPrioEnv(t, rules, nil)
+			pem, pw := "app WARN "+secretPEM, "app WARN login password="+secretPass
+			var firstIDs []string
+			for _, l := range e.feed(pem, pem, pem, pw, pw) {
+				firstIDs = append(firstIDs, l.ID())
+			}
+			if len(firstIDs) != 2 {
+				t.Fatalf("shipped %d first lines, want 2", len(firstIDs))
+			}
+			e.clk.advance(61 * time.Second)
+			_, markers := split(e.feed())
+			if len(markers) != 2 {
+				t.Fatalf("markers %d, want 2", len(markers))
+			}
+			for _, m := range markers {
+				txt := string(m.Text)
+				if !markerRe.MatchString(txt) || strings.Contains(txt, secretPEM) || strings.Contains(txt, secretPass) {
+					t.Fatalf("marker text %q", txt)
+				}
+				id := txt[strings.LastIndex(txt, "first ")+len("first "):strings.LastIndex(txt, ")")]
+				if !slices.Contains(firstIDs, id) {
+					t.Fatalf("marker first %q is not the ID of a queued first line %v", id, firstIDs)
+				}
+			}
+			raw, err := os.ReadFile(e.state)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if bytes.Contains(raw, []byte(secretPEM)) || bytes.Contains(raw, []byte(secretPass)) || bytes.Contains(raw, []byte(`"tpl"`)) {
+				t.Fatalf("state carries raw text: %s", raw)
+			}
+			m, err := json.Marshal(e.tl.state)
+			if err != nil || bytes.Contains(m, []byte(secretPass)) {
+				t.Fatalf("marshalled state %s err %v", m, err)
+			}
+		})
+	}
+}
+
+func TestPriorityStandingMarkerShape(t *testing.T) {
+	e := newPrioEnv(t, defaultRules(), nil)
+	for i := 0; i <= 19; i++ {
+		_, markers := split(e.feed(conn(i)))
+		for _, m := range markers {
+			if m.MarkerStanding {
+				if !markerRe.MatchString(string(m.Text)) || m.Repeat != 1 {
+					t.Fatalf("standing marker %q repeat %d", m.Text, m.Repeat)
+				}
+				return
+			}
+		}
+		e.clk.advance(100 * time.Second)
+	}
+	t.Fatal("no standing marker")
+}
+
+func TestPriorityOldTplStateLoads(t *testing.T) {
+	e := newPrioEnv(t, defaultRules(), nil)
+	e.feed(conn(1), conn(2))
+	st, _, _ := loadState(e.state)
+	raw, _ := json.Marshal(st)
+	old := bytes.Replace(raw, []byte(`"first":`), []byte(`"tpl":"old text","first":`), 1)
+	if bytes.Equal(old, raw) {
+		t.Fatal("fixture not rewritten")
+	}
+	if err := os.WriteFile(e.state, old, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	e.reopen()
+	if len(e.tl.pr.win) != 1 {
+		t.Fatalf("windows %d", len(e.tl.pr.win))
+	}
+	e.clk.advance(61 * time.Second)
+	_, markers := split(e.feed())
+	if len(markers) != 1 || !markerRe.MatchString(string(markers[0].Text)) {
+		t.Fatalf("markers %+v", markers)
+	}
+}
+
+func TestPriorityMarkerWithoutFirstOmitsIt(t *testing.T) {
+	e := newPrioEnv(t, defaultRules(), nil)
+	e.feed(conn(1), conn(2))
+	for _, w := range e.tl.pr.win {
+		w.First = ""
+	}
+	e.clk.advance(61 * time.Second)
+	_, markers := split(e.feed())
+	if len(markers) != 1 || string(markers[0].Text) != "collapsed 1 (rule r)" {
+		t.Fatalf("markers %+v", markers)
+	}
+}
+
+// A rate-dropped or run-collapsed first line must not let a later line (a Security one included) open the episode.
+func TestPriorityCandidateNeverOutlivesItsLine(t *testing.T) {
+	dir := t.TempDir()
+	auth := filepath.Join(dir, "auth")
+	appendTo(t, auth, "init\n")
+	e := newPrioEnv(t, defaultRules(), func(c *Config) {
+		c.RatePerSec, c.RateBurst = 1, 1
+		c.Sources = append(c.Sources, SourceConfig{Name: "auth", Path: auth, Security: true})
+	})
+	e.feed()
+	appendTo(t, auth, "app WARN sec line\n")
+	appendTo(t, e.path, "app WARN first ok 1\napp WARN rate victim two\n")
+	e.feed()
+	for _, w := range e.tl.pr.win {
+		if w.First == "" {
+			t.Fatalf("episode without a first ID")
+		}
+	}
+	if len(e.tl.pr.win) != 1 {
+		t.Fatalf("windows %d: only the queued non-security line may open an episode", len(e.tl.pr.win))
+	}
+}
+
+func TestPriorityLoadKeepsOwedKeys(t *testing.T) {
+	e := newPrioEnv(t, defaultRules(), nil)
+	e.feed(conn(1), conn(2))
+	e.reopen()
+	e.clk.advance(10 * time.Hour) // far past 2*Reemit with a held hit
+	e.reopen()
+	if len(e.tl.pr.win) != 1 {
+		t.Fatalf("a key with held hits expired on load: %d", len(e.tl.pr.win))
+	}
+	_, markers := split(e.feed())
+	if len(markers) != 1 || markers[0].Repeat != 1 {
+		t.Fatalf("owed marker not shipped: %+v", markers)
+	}
+}
+
+func TestPriorityClockStepBackDoesNotStallWindow(t *testing.T) {
+	e := newPrioEnv(t, defaultRules(), nil)
+	e.feed(conn(1), conn(2))
+	e.clk.advance(-2 * time.Hour)
+	e.feed() // clamps
+	e.clk.advance(61 * time.Second)
+	_, markers := split(e.feed())
+	if len(markers) != 1 {
+		t.Fatalf("window stalled after a backward step: %+v", markers)
+	}
+}
+
+func TestPriorityTickSkipsScanBetweenDueTimes(t *testing.T) {
+	rules := []PriorityRule{{Name: "r", Logger: "app", Class: P2, Action: PriorityCollapse, Window: time.Hour, Reemit: 2 * time.Hour}}
+	e := newPrioEnv(t, rules, nil)
+	var lines []string
+	for i := 0; i < 283; i++ {
+		lines = append(lines, "app WARN "+uniqWord(i)+" failed", "app WARN "+uniqWord(i)+" failed")
+	}
+	e.feed(lines...)
+	e.feed() // one scan settles next-due
+	before := e.tl.pr.scanned
+	for i := 0; i < 50; i++ {
+		e.clk.advance(time.Second)
+		e.feed()
+	}
+	if got := e.tl.pr.scanned - before; got != 0 {
+		t.Fatalf("tick scanned %d keys between due times", got)
+	}
+	e.clk.advance(time.Hour)
+	if _, markers := split(e.feed()); len(markers) == 0 || e.tl.pr.scanned == before {
+		t.Fatalf("a due window must scan and ship: %d markers", len(markers))
+	}
+}
+
+func TestPriorityLoadStateBadDebounceKeepsCursors(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	good := `{"version":1,"sources":{"syslog":{"path":"/x","offset":42}},"debounce":%s}`
+	for _, deb := range []string{`"garbage"`, `{"r":{"a|1":{"ep":"x"}}}`, `[1]`} {
+		if err := os.WriteFile(path, []byte(fmt.Sprintf(good, deb)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		st, reset, err := loadState(path)
+		if err != nil || !reset || st.Sources["syslog"].Offset != 42 || st.Debounce != nil {
+			t.Fatalf("%s: state %+v reset %v err %v", deb, st, reset, err)
+		}
+	}
+}
+
+// The cached encoder must write the bytes encoding/json writes for the same state, whatever the delta sequence.
+func TestPriorityEncoderCacheMatchesJSON(t *testing.T) {
+	var enc debEnc
+	base := map[string]debounceSrc(nil)
+	src := map[string]srcState{"syslog": {Path: "/p", Offset: 5}}
+	for round := 0; round < 60; round++ {
+		var deb []debDelta
+		for j := 0; j < 7; j++ {
+			i := (round*7 + j*13) % 40
+			rule := []string{"r1", "r<2>", "r3"}[i%3]
+			d := debDelta{rule: rule, key: dbKey{src: []string{"syslog", "kern"}[i%2], tpl: uint64(i) * 0x9e3779b97f4a7c15}}
+			if round%5 == 4 && j%2 == 0 {
+				d.del = true
+			} else {
+				d.e = debounceEntry{Ep: int64(round), Last: int64(j), Seen: int64(i), Held: uint64(j), First: fmt.Sprintf("1-%x-%x", i, round)}
+			}
+			deb = append(deb, d)
+		}
+		base = applyDebounce(base, deb)
+		enc.apply(deb)
+		want, err := json.Marshal(stateFile{Version: 1, Sources: src, Debounce: base})
+		if err != nil {
+			t.Fatal(err)
+		}
+		plain, _ := json.Marshal(stateFile{Version: 1, Sources: src})
+		if got := enc.splice(plain); !bytes.Equal(got, want) {
+			t.Fatalf("round %d:\nenc  %s\njson %s", round, got, want)
+		}
 	}
 }
