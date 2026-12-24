@@ -143,8 +143,11 @@ func TestRecordR2DiscardedLinesCounted(t *testing.T) {
 		if got := recLines(t, tl); len(got) != 0 {
 			t.Fatalf("a discard span must emit nothing, got %q", recStrings(got))
 		}
-		if n := tl.Stats().RecordDiscardedLines; n != 3 {
-			t.Fatalf("RecordDiscardedLines=%d, want 3", n)
+		// The record (29-byte header plus 103 bytes per body line) crosses 1024 bytes at body line 10, so the 40 body
+		// lines that arrived after it in the SAME read are discarded too: 40 + the 3 appended here. The count does not
+		// depend on how the bytes were split across reads (record_bound_test.go pins that for every split point).
+		if n := tl.Stats().RecordDiscardedLines; n != 43 {
+			t.Fatalf("RecordDiscardedLines=%d, want 43", n)
 		}
 	})
 
