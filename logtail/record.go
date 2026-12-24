@@ -37,13 +37,14 @@ func trimCR(b []byte) []byte {
 // emitRecord emits one record through the same filter path as a line.
 func (t *Tailer) emitRecord(s *source, r *reader, off int64, rec []byte, truncated bool, b *Batch) {
 	t.stats.Records++
+	rec = trimCR(rec) // before the bound: a CRLF file's final "\r" is not record content
 	if len(rec) > t.cfg.MaxRecordBytes {
 		rec, truncated = rec[:t.cfg.MaxRecordBytes], true
 	}
 	if truncated {
 		t.stats.RecordsTruncated++
 	}
-	t.emit(s, r, off, trimCR(rec), truncated, b)
+	t.emit(s, r, off, rec, truncated, b)
 }
 
 // headOf bounds a line to MaxLineBytes for classification and for lines that stand alone (orphans, headers).
@@ -92,10 +93,12 @@ func (t *Tailer) frameRecords(s *source, r *reader, buf []byte, base int64, b *B
 		case open && long:
 			t.emitRecord(s, r, base+int64(hdr), buf[hdr:pos-1], true, b)
 			open, r.discard = false, true
+			t.stats.RecordDiscardedLines++
 		case open:
 			t.stats.RecordContinuations++
 		case r.discard:
 			// The rest of an over-long record, or of an over-long header's body: dropped, the cursor still advances.
+			t.stats.RecordDiscardedLines++
 		default:
 			t.stats.RecordOrphans++
 			t.emitRecord(s, r, base+int64(pos), line, long, b)
@@ -127,14 +130,14 @@ func (t *Tailer) readFramed(s *source, r *reader, buf, chunk []byte, chunkBase, 
 	base := r.pendStart
 	consumed, tailStart := t.frameRecords(s, r, buf, base, b)
 	tail := buf[tailStart:]
-	if r.open && tailStart-consumed-1 > t.cfg.MaxRecordBytes {
+	if r.open && len(trimCR(buf[consumed:tailStart-1])) > t.cfg.MaxRecordBytes {
 		// The open record outgrew its bound, measured on COMPLETE lines only (a partial last line does not count): emit its
 		// head now, hold nothing, and drop the rest line by line until the next start line.
 		t.emitRecord(s, r, base+int64(consumed), buf[consumed:tailStart-1], false, b)
 		r.open, r.discard, r.scanned = false, true, 0
 		consumed = tailStart
 	}
-	if len(tail) > t.cfg.MaxLineBytes {
+	if len(trimCR(tail)) > t.cfg.MaxLineBytes { // a pending "\r" is the line ending, not content: the line is as long whole as split
 		// An over-long line is still arriving. Its first MaxLineBytes decide whether it starts a record (one match per
 		// line, however many reads it straddles); it closes the open record first, so the head is all that is ever held.
 		head := tail[:t.cfg.MaxLineBytes]
@@ -163,6 +166,7 @@ func (t *Tailer) finishLongLine(s *source, r *reader, b *Batch) {
 		t.emitRecord(s, r, r.pendStart, r.carry, true, b)
 		r.discard = true
 	case r.discard:
+		t.stats.RecordDiscardedLines++
 	default:
 		t.stats.RecordOrphans++
 		t.emitRecord(s, r, r.pendStart, r.carry, true, b)

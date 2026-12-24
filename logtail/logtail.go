@@ -211,6 +211,9 @@ type Stats struct {
 	// RecordIdleFlushes records closed by RecordIdle, RecordsTruncated records cut at MaxRecordBytes. On such a source
 	// LinesRead and LinesEmitted count records.
 	Records, RecordContinuations, RecordOrphans, RecordIdleFlushes, RecordsTruncated uint64
+	// RecordDiscardedLines counts complete lines dropped inside a discard span (the rest of a record that outgrew
+	// MaxRecordBytes, or the body of an over-long header): the only trace of that data beyond the head's Truncated flag.
+	RecordDiscardedLines uint64
 }
 
 type reader struct {
