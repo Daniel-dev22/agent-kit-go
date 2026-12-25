@@ -1,5 +1,9 @@
-// Package unixhttp serves and calls HTTP over a unix socket with owner-only
-// permissions, SO_PEERCRED uid enforcement and stale-socket cleanup.
+// Package unixhttp serves and calls HTTP over a unix socket, owner-only by
+// default, with SO_PEERCRED uid enforcement and stale-socket cleanup.
+//
+// Two processes under different users need ListenMode on the server (a
+// group-accessible socket, the peer's access granted by the caller with an ACL
+// or group on the socket or its directory) and ClientUID on the client.
 package unixhttp
 
 import (
@@ -9,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -21,16 +26,41 @@ var ErrInUse = errors.New("unixhttp: socket is in use by a live listener")
 // no listener is removed; a live listener yields ErrInUse. Only connections from
 // uid are accepted (others are closed before any byte is read).
 func Listen(path string, uid int) (net.Listener, error) {
+	return listen(path, uid, 0o600)
+}
+
+// ListenMode is Listen with the socket's permission bits chosen by the caller.
+// uid is still the only peer accepted, whatever the mode lets connect. mode must
+// keep owner read/write and may add group bits only (0600 to 0660): world bits
+// and a negative uid are refused before the path is touched. The mode is applied
+// with chmod, so on a path with a POSIX ACL the group bits become the ACL mask.
+func ListenMode(path string, uid int, mode os.FileMode) (net.Listener, error) {
+	if uid < 0 {
+		return nil, fmt.Errorf("unixhttp: refusing to listen for invalid peer uid %d", uid)
+	}
+	if mode&^0o660 != 0 || mode&0o600 != 0o600 {
+		return nil, fmt.Errorf("unixhttp: refusing socket mode %v (want 0600 to 0660)", mode)
+	}
+	return listen(path, uid, mode)
+}
+
+// umaskMu serialises the umask window in listen: the umask is process-wide, so
+// two overlapping set/restore pairs could leave the wrong one in place.
+var umaskMu sync.Mutex
+
+func listen(path string, uid int, mode os.FileMode) (net.Listener, error) {
 	if err := clearStale(path); err != nil {
 		return nil, err
 	}
-	old := unix.Umask(0o177)
+	umaskMu.Lock()
+	old := unix.Umask(int(0o777 &^ mode))
 	l, err := net.Listen("unix", path)
 	unix.Umask(old)
+	umaskMu.Unlock()
 	if err != nil {
 		return nil, err
 	}
-	if err := os.Chmod(path, 0o600); err != nil {
+	if err := os.Chmod(path, mode); err != nil {
 		l.Close()
 		return nil, err
 	}
@@ -67,7 +97,7 @@ func (p *peerListener) Accept() (net.Conn, error) {
 		if err != nil {
 			return nil, err
 		}
-		if peerUID(c) == p.uid {
+		if peerIs(peerUID(c), p.uid) {
 			return c, nil
 		}
 		c.Close()
@@ -94,7 +124,13 @@ func peerUID(c net.Conn) int {
 	return uid
 }
 
-// ErrWrongPeer is returned by a Client dial when the socket's server runs as a different uid.
+// peerIs reports whether the peer uid read from a connection is the wanted one.
+// peerUID returns -1 when it cannot read the credentials; that never matches,
+// even if -1 was (wrongly) configured as the wanted uid.
+func peerIs(got, want int) bool { return got >= 0 && got == want }
+
+// ErrWrongPeer is returned by a Client or ClientUID dial when the socket's server
+// does not run as the required uid (test with errors.Is).
 var ErrWrongPeer = errors.New("unixhttp: socket server uid differs from the caller's")
 
 // Client returns an http.Client that dials the socket at path whatever the URL host is.
@@ -102,6 +138,30 @@ var ErrWrongPeer = errors.New("unixhttp: socket server uid differs from the call
 // (closing the connection) otherwise, so a socket planted by another user is never trusted.
 func Client(path string, timeout time.Duration) *http.Client {
 	uid := os.Getuid()
+	return client(path, timeout, uid, func(got int) error {
+		return fmt.Errorf("%w (server uid %d, caller uid %d)", ErrWrongPeer, got, uid)
+	})
+}
+
+// ClientUID is Client for a server that runs as another user: every dial requires
+// the server's SO_PEERCRED uid to equal serverUID, and no other uid is accepted
+// (not the caller's own). A negative serverUID refuses every dial.
+func ClientUID(path string, timeout time.Duration, serverUID int) *http.Client {
+	return client(path, timeout, serverUID, func(got int) error {
+		return &uidError{got: got, want: serverUID}
+	})
+}
+
+// uidError is ClientUID's refusal; the default error text would name the wrong rule.
+type uidError struct{ got, want int }
+
+func (e *uidError) Error() string {
+	return fmt.Sprintf("unixhttp: socket server uid %d is not the expected uid %d", e.got, e.want)
+}
+
+func (e *uidError) Unwrap() error { return ErrWrongPeer }
+
+func client(path string, timeout time.Duration, want int, refuse func(got int) error) *http.Client {
 	return &http.Client{
 		Timeout: timeout,
 		Transport: &http.Transport{
@@ -111,9 +171,9 @@ func Client(path string, timeout time.Duration) *http.Client {
 				if err != nil {
 					return nil, err
 				}
-				if got := peerUID(c); got != uid {
+				if got := peerUID(c); !peerIs(got, want) {
 					c.Close()
-					return nil, fmt.Errorf("%w (server uid %d, caller uid %d)", ErrWrongPeer, got, uid)
+					return nil, refuse(got)
 				}
 				return c, nil
 			},
