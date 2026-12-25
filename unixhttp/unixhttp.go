@@ -3,7 +3,9 @@
 //
 // Two processes under different users need ListenMode on the server (a
 // group-accessible socket, the peer's access granted by the caller with an ACL
-// or group on the socket or its directory) and ClientUID on the client.
+// or group on the socket or its directory) and ClientUID on the client. On the
+// directory grant the peer search (x) only, never write: a peer that can write
+// it can replace the socket.
 package unixhttp
 
 import (
@@ -53,7 +55,10 @@ func listen(path string, uid int, mode os.FileMode) (net.Listener, error) {
 		return nil, err
 	}
 	umaskMu.Lock()
-	old := unix.Umask(int(0o777 &^ mode))
+	// Always owner-only here, whatever mode asks: the umask also applies to every
+	// file other goroutines create and children they fork meanwhile. Only the
+	// socket is widened, by the chmod below.
+	old := unix.Umask(0o177)
 	l, err := net.Listen("unix", path)
 	unix.Umask(old)
 	umaskMu.Unlock()

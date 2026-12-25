@@ -109,6 +109,44 @@ func TestListenModeWrongPeerNeverReachesHandler(t *testing.T) {
 	}
 }
 
+// A refused peer is closed and Accept keeps waiting: returning an error instead
+// would end the caller's http.Serve, letting any connecting peer stop the server.
+func TestRefusalDoesNotEndAccept(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "s.sock")
+	l, err := ListenMode(p, os.Getuid()+1, 0o660)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		c, err := l.Accept()
+		if err == nil {
+			c.Close()
+		}
+		done <- err
+	}()
+	for range 2 {
+		c, err := net.Dial("unix", p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.SetDeadline(time.Now().Add(time.Second))
+		if _, err := c.Read(make([]byte, 1)); err != io.EOF {
+			t.Fatalf("refused peer: got %v, want EOF", err)
+		}
+		c.Close()
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("Accept returned after a refusal: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	l.Close()
+	if err := <-done; !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("Accept after Close: %v", err)
+	}
+}
+
 func TestClientUID(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "s.sock")
 	hits := serveMode(t, p, os.Getuid(), 0o660)
