@@ -41,6 +41,11 @@ var ErrNotOwner = errors.New("intentq: intent is not running under this owner")
 // ErrNotFound is returned by Get when no intent has the id.
 var ErrNotFound = errors.New("intentq: intent not found")
 
+// ErrMaybePruned is returned by Enqueue for an Item with Attempted set when no row has
+// the key and one may have existed and been pruned since that time. Nothing is stored:
+// the caller cannot know whether the earlier attempt ran, so it must not resend.
+var ErrMaybePruned = errors.New("intentq: an earlier attempt may have run and been pruned")
+
 var identRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,62}$`)
 
 // Config for a Queue.
@@ -61,6 +66,11 @@ type Item struct {
 	// Subject groups intents by the thing they act on (e.g. a pane id) so an
 	// event about that thing can Wake exactly its pending intents. Optional.
 	Subject string
+	// Attempted is when the caller FIRST tried to submit this key, written durably
+	// before that try and reused on every resend. When set, Enqueue never creates a
+	// row for a key that may already have run and been pruned (ErrMaybePruned).
+	// Zero keeps the plain behaviour.
+	Attempted time.Time
 }
 
 // Intent is a stored row.
@@ -117,7 +127,38 @@ func New(ctx context.Context, db *sql.DB, cfg Config) (*Queue, error) {
 			return nil, err
 		}
 	}
+	if err := q.watermark(ctx); err != nil {
+		return nil, err
+	}
 	return q, nil
+}
+
+// watermark creates <t>_pruned: through_ms is the latest time any deleted intent was
+// created or updated. A new, recreated or upgraded database starts at now, because
+// nothing is known about what it held before. A trigger moves it, so every delete
+// does, in its own transaction, including one by an older binary after a rollback.
+func (q *Queue) watermark(ctx context.Context) error {
+	tx, err := q.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf(
+		`CREATE TABLE IF NOT EXISTS %s_pruned (id INTEGER PRIMARY KEY CHECK (id=1), through_ms INTEGER NOT NULL)`, q.t)); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf(
+		`INSERT OR IGNORE INTO %s_pruned(id,through_ms) VALUES(1,?)`, q.t), ms(q.cfg.Now())); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf(
+		`CREATE TRIGGER IF NOT EXISTS %[1]s_pruned_mark AFTER DELETE ON %[1]s BEGIN
+			UPDATE %[1]s_pruned SET through_ms=MAX(through_ms,OLD.created_ms,OLD.updated_ms)
+			WHERE id=1 AND through_ms<MAX(OLD.created_ms,OLD.updated_ms);
+		END`, q.t)); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func ms(t time.Time) int64 { return t.UnixMilli() }
@@ -134,6 +175,9 @@ func (q *Queue) Enqueue(ctx context.Context, it Item) (id int64, state State, cr
 		ttl = q.cfg.DefaultTTL
 	}
 	now := q.cfg.Now()
+	if !it.Attempted.IsZero() {
+		return q.enqueueAttempted(ctx, it, now, ttl)
+	}
 	res, err := q.db.ExecContext(ctx, fmt.Sprintf(
 		`INSERT INTO %s(key,kind,payload,state,created_ms,next_ms,expires_ms,updated_ms,subject) VALUES(?,?,?,?,?,?,?,?,?)
 		 ON CONFLICT(key) DO NOTHING`, q.t),
@@ -145,6 +189,55 @@ func (q *Queue) Enqueue(ctx context.Context, it Item) (id int64, state State, cr
 	var st string
 	err = q.db.QueryRowContext(ctx, fmt.Sprintf(`SELECT id,state FROM %s WHERE key=?`, q.t), it.Key).Scan(&id, &st)
 	return id, State(st), n == 1, err
+}
+
+// enqueueAttempted checks the watermark inside the insert, so no prune can fall
+// between them. The transaction starts with the write: a read upgraded to a write
+// can fail with a busy snapshot that busy_timeout does not retry.
+func (q *Queue) enqueueAttempted(ctx context.Context, it Item, now time.Time, ttl time.Duration) (int64, State, bool, error) {
+	tx, err := q.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, "", false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	// attempted<=now: a row stamped before its own attempt (the clock stepped back)
+	// would be pruned without moving the watermark past the attempt. A missing
+	// watermark row compares as NULL, so it refuses.
+	at := ms(it.Attempted)
+	res, err := tx.ExecContext(ctx, fmt.Sprintf(
+		`INSERT INTO %[1]s(key,kind,payload,state,created_ms,next_ms,expires_ms,updated_ms,subject)
+		 SELECT ?,?,?,?,?,?,?,?,? WHERE (SELECT through_ms FROM %[1]s_pruned WHERE id=1)<? AND ?<=?
+		 ON CONFLICT(key) DO NOTHING`, q.t),
+		it.Key, it.Kind, it.Payload, string(Pending), ms(now), ms(now), ms(now.Add(ttl)), ms(now), it.Subject,
+		at, at, ms(now))
+	if err != nil {
+		return 0, "", false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, "", false, err
+	}
+	var (
+		id, created int64
+		st          string
+	)
+	err = tx.QueryRowContext(ctx, fmt.Sprintf(`SELECT id,state,created_ms FROM %s WHERE key=?`, q.t), it.Key).Scan(&id, &st, &created)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, "", false, ErrMaybePruned
+	}
+	if err != nil {
+		return 0, "", false, err
+	}
+	if n == 0 && created < at {
+		// The row predates the attempt: make its eventual prune cover the attempt.
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`UPDATE %s SET updated_ms=MAX(updated_ms,?) WHERE id=?`, q.t), ms(now), id); err != nil {
+			return 0, "", false, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, "", false, err
+	}
+	return id, State(st), n == 1, nil
 }
 
 const cols = `id,key,kind,payload,state,attempts,reason,created_ms,next_ms,expires_ms,lease_owner,lease_ms`
