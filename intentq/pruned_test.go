@@ -281,76 +281,106 @@ func TestPrunedConcurrentPruneNeverRecreatesKey(t *testing.T) {
 	ctx := context.Background()
 	c := &clock{t: pruneEpoch}
 	q := newQ(t, filepath.Join(t.TempDir(), "q.db"), c, nil)
-	c.advance(time.Minute)
-	at := pruneEpoch.Add(30 * time.Second)
-	const keys = 64
-	// Even keys: a Done row the pruner may delete. Odd keys: no row, the attempt may create it.
-	for i := 0; i < keys; i += 2 {
-		id, _, _, err := q.Enqueue(ctx, Item{Key: fmt.Sprintf("k%d", i), Kind: "clear"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		prFinishDone(t, q, id)
-	}
-	var (
-		created          [keys]atomic.Int64
-		refused, existed atomic.Int64
-		pruner           sync.WaitGroup
-		wg               sync.WaitGroup
+	const (
+		rounds    = 20
+		keys      = 32
+		resenders = 4
 	)
-	stop := make(chan struct{})
-	pruner.Add(1)
-	go func() {
-		defer pruner.Done()
-		for {
-			select {
-			case <-stop:
-				return
-			default:
-			}
-			if _, err := q.db.ExecContext(ctx, `DELETE FROM intents WHERE state='done'`); err != nil {
-				t.Errorf("prune delete: %v", err)
-				return
-			}
+	var (
+		createdTotal     atomic.Int64
+		refused, existed atomic.Int64
+	)
+	// resend has every resender submit all keys with the round's Attempted, each starting at a different key.
+	resend := func(t *testing.T, at time.Time, created []atomic.Int64) {
+		var wg sync.WaitGroup
+		for w := 0; w < resenders; w++ {
+			wg.Add(1)
+			go func(w int) {
+				defer wg.Done()
+				for j := 0; j < keys; j++ {
+					i := (j + w*keys/resenders) % keys
+					_, _, ok, err := q.Enqueue(ctx, Item{Key: fmt.Sprintf("k%d", i), Kind: "clear", Attempted: at})
+					switch {
+					case errors.Is(err, ErrMaybePruned):
+						refused.Add(1)
+					case err != nil:
+						t.Errorf("enqueue k%d: %v", i, err)
+					case ok:
+						created[i].Add(1)
+						createdTotal.Add(1)
+					default:
+						existed.Add(1)
+					}
+				}
+			}(w)
 		}
-	}()
-	const enqueuers = 4
-	for w := 0; w < enqueuers; w++ {
-		wg.Add(1)
-		go func(w int) {
-			defer wg.Done()
-			for j := 0; j < keys; j++ {
-				i := (j + w*keys/enqueuers) % keys
-				_, _, ok, err := q.Enqueue(ctx, Item{Key: fmt.Sprintf("k%d", i), Kind: "clear", Attempted: at})
-				switch {
-				case errors.Is(err, ErrMaybePruned):
-					refused.Add(1)
-				case err != nil:
-					t.Errorf("enqueue k%d: %v", i, err)
-				case ok:
-					created[i].Add(1)
+		wg.Wait()
+	}
+	for r := 0; r < rounds; r++ {
+		// The clock moves only between rounds, while no goroutine is running. The attempt is
+		// 30s after the previous round's now, which is at or after the watermark that round left.
+		c.advance(time.Minute)
+		at := c.now().Add(-30 * time.Second)
+
+		// Phase 1: each key is created by exactly one of the resenders, then finished Done.
+		first := make([]atomic.Int64, keys)
+		resend(t, at, first)
+		finished := 0
+		for {
+			got, err := q.Claim(ctx, "w", time.Minute)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got == nil {
+				break
+			}
+			if err := q.Finish(ctx, got.ID, "w", Done, "ok"); err != nil {
+				t.Fatal(err)
+			}
+			finished++
+		}
+		if finished != keys {
+			t.Fatalf("round %d: finished %d rows, want %d", r, finished, keys)
+		}
+
+		// Phase 2: the pruner deletes the Done rows while the resenders resend the same Attempted.
+		resent := make([]atomic.Int64, keys)
+		stop := make(chan struct{})
+		var pruner sync.WaitGroup
+		pruner.Add(1)
+		go func() {
+			defer pruner.Done()
+			for {
+				select {
+				case <-stop:
+					return
 				default:
-					existed.Add(1)
+				}
+				if _, err := q.db.ExecContext(ctx, `DELETE FROM intents WHERE state='done'`); err != nil {
+					t.Errorf("prune delete: %v", err)
+					return
 				}
 			}
-		}(w)
-	}
-	wg.Wait()
-	close(stop)
-	pruner.Wait()
+		}()
+		resend(t, at, resent)
+		close(stop)
+		pruner.Wait()
 
-	var createdTotal int64
-	for i := range created {
-		n := created[i].Load()
-		createdTotal += n
-		if n > 1 {
-			t.Errorf("key k%d created %d times for one attempt", i, n)
+		// Drain the rows the pruner did not reach, so every round starts with no rows.
+		if _, err := q.db.Exec(`DELETE FROM intents WHERE state='done'`); err != nil {
+			t.Fatal(err)
 		}
-		if i%2 == 0 && n != 0 {
-			t.Errorf("key k%d had a Done row and was created again", i)
+		for i := 0; i < keys; i++ {
+			if n := first[i].Load() + resent[i].Load(); n != 1 {
+				t.Errorf("round %d key k%d created %d times for one attempt (first send %d, resend %d)",
+					r, i, n, first[i].Load(), resent[i].Load())
+			}
 		}
 	}
-	t.Logf("created=%d refused=%d existing=%d", createdTotal, refused.Load(), existed.Load())
+	if createdTotal.Load() == 0 {
+		t.Fatal("no attempted enqueue created a row: the race was never exercised")
+	}
+	t.Logf("created=%d refused=%d existing=%d", createdTotal.Load(), refused.Load(), existed.Load())
 }
 
 func TestPrunedZeroAttemptedUnchangedWithFutureWatermark(t *testing.T) {
