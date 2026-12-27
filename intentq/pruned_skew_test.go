@@ -357,6 +357,17 @@ func TestPrunedAgedDatabaseInsertsOnceAfterClockCatchesUp(t *testing.T) {
 	}
 }
 
+// "Ahead" is retryable only for an attempt strictly more than maxAttemptSkew after the
+// database was opened.
+func TestPrunedAheadNeedsAnAgeStrictlyOverTheSkew(t *testing.T) {
+	c := &clock{t: pruneEpoch}
+	q := newQ(t, filepath.Join(t.TempDir(), "q.db"), c, nil)
+	c.advance(maxAttemptSkew - time.Second)
+	at := pruneEpoch.Add(maxAttemptSkew)
+	prRefuseAs(t, q, "k", at, ErrMaybePruned)
+	prRefuseAs(t, q, "k", at.Add(time.Millisecond), ErrAttemptAhead)
+}
+
 // Reopening an existing database must leave opened_ms as first written.
 func TestPrunedReopenKeepsOpenedMs(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "q.db")
