@@ -127,7 +127,7 @@ func TestPrunedAttemptedLaterThanNowRefused(t *testing.T) {
 	c := &clock{t: pruneEpoch}
 	q := newQ(t, filepath.Join(t.TempDir(), "q.db"), c, nil)
 	c.advance(time.Minute)
-	prRefuse(t, q, "k", c.now().Add(time.Second))
+	prRefuseAs(t, q, "k", c.now().Add(time.Second), ErrAttemptAhead)
 }
 
 func TestPrunedClockStepBackBeforeFinishStillRefused(t *testing.T) {
@@ -316,7 +316,10 @@ func TestPrunedConcurrentPruneNeverRecreatesKey(t *testing.T) {
 		}
 		wg.Wait()
 	}
-	for r := 0; r < rounds; r++ {
+	// Run at least `rounds`, then keep going until the pruner has won a race once
+	// (a resend refused with ErrMaybePruned) or 30s pass. Checked in aggregate below.
+	deadline := time.Now().Add(30 * time.Second)
+	for r := 0; r < rounds || (refused.Load() == 0 && time.Now().Before(deadline)); r++ {
 		// The clock moves only between rounds, while no goroutine is running. The attempt is
 		// 30s after the previous round's now, which is at or after the watermark that round left.
 		c.advance(time.Minute)
@@ -379,6 +382,9 @@ func TestPrunedConcurrentPruneNeverRecreatesKey(t *testing.T) {
 	}
 	if createdTotal.Load() == 0 {
 		t.Fatal("no attempted enqueue created a row: the race was never exercised")
+	}
+	if refused.Load() == 0 {
+		t.Fatal("the pruner never won the race: no resend was refused with ErrMaybePruned in 30s")
 	}
 	t.Logf("created=%d refused=%d existing=%d", createdTotal.Load(), refused.Load(), existed.Load())
 }

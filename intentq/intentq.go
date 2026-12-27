@@ -46,6 +46,18 @@ var ErrNotFound = errors.New("intentq: intent not found")
 // the caller cannot know whether the earlier attempt ran, so it must not resend.
 var ErrMaybePruned = errors.New("intentq: an earlier attempt may have run and been pruned")
 
+// ErrAttemptAhead is returned by Enqueue when Attempted is later than the queue's
+// clock (which stepped back) and the watermark does not already refuse it. Nothing is
+// stored. The caller retries later with the SAME Attempted; stamping a new one would
+// defeat the guard.
+var ErrAttemptAhead = errors.New("intentq: attempted time is ahead of the clock, retry with the same value")
+
+// maxAttemptSkew bounds how far ahead of the clock an Attempted time may move a row's
+// updated_ms, so one wrong value cannot push the watermark far enough to refuse every
+// later attempt. A larger clock step, with the row pruned before the clock catches up,
+// is not covered.
+const maxAttemptSkew = 24 * time.Hour
+
 var identRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,62}$`)
 
 // Config for a Queue.
@@ -68,7 +80,8 @@ type Item struct {
 	Subject string
 	// Attempted is when the caller FIRST tried to submit this key, written durably
 	// before that try and reused on every resend. When set, Enqueue never creates a
-	// row for a key that may already have run and been pruned (ErrMaybePruned).
+	// row for a key that may already have run and been pruned (ErrMaybePruned), or
+	// for an attempt later than the queue's clock (ErrAttemptAhead).
 	// Zero keeps the plain behaviour.
 	Attempted time.Time
 }
@@ -223,14 +236,18 @@ func (q *Queue) enqueueAttempted(ctx context.Context, it Item, now time.Time, tt
 	)
 	err = tx.QueryRowContext(ctx, fmt.Sprintf(`SELECT id,state,created_ms FROM %s WHERE key=?`, q.t), it.Key).Scan(&id, &st, &created)
 	if errors.Is(err, sql.ErrNoRows) {
-		return 0, "", false, ErrMaybePruned
+		return 0, "", false, q.refusal(ctx, tx, at, ms(now))
 	}
 	if err != nil {
 		return 0, "", false, err
 	}
+	if n == 0 && at > ms(now.Add(maxAttemptSkew)) {
+		return 0, "", false, ErrAttemptAhead
+	}
 	if n == 0 && created < at {
-		// The row predates the attempt: make its eventual prune cover the attempt.
-		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`UPDATE %s SET updated_ms=MAX(updated_ms,?) WHERE id=?`, q.t), ms(now), id); err != nil {
+		// The row predates the attempt: make its eventual prune cover the attempt,
+		// even when the clock has stepped back to before it.
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`UPDATE %s SET updated_ms=MAX(updated_ms,?,?) WHERE id=?`, q.t), ms(now), at, id); err != nil {
 			return 0, "", false, err
 		}
 	}
@@ -238,6 +255,23 @@ func (q *Queue) enqueueAttempted(ctx context.Context, it Item, now time.Time, tt
 		return 0, "", false, err
 	}
 	return id, State(st), n == 1, nil
+}
+
+// refusal names why a guarded insert stored nothing. The watermark comes first: it
+// refuses for good, while an attempt ahead of the clock can be retried.
+func (q *Queue) refusal(ctx context.Context, tx *sql.Tx, at, now int64) error {
+	var through int64
+	err := tx.QueryRowContext(ctx, fmt.Sprintf(`SELECT through_ms FROM %s_pruned WHERE id=1`, q.t)).Scan(&through)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrMaybePruned
+	}
+	if err != nil {
+		return err
+	}
+	if through < at && at > now {
+		return ErrAttemptAhead
+	}
+	return ErrMaybePruned
 }
 
 const cols = `id,key,kind,payload,state,attempts,reason,created_ms,next_ms,expires_ms,lease_owner,lease_ms`
@@ -269,7 +303,7 @@ func (q *Queue) Claim(ctx context.Context, owner string, lease time.Duration) (*
 	defer func() { _ = tx.Rollback() }()
 	now := q.cfg.Now()
 	in, err := scan(tx.QueryRowContext(ctx, fmt.Sprintf(
-		`UPDATE %s SET state='running', attempts=attempts+1, lease_owner=?, lease_ms=?, updated_ms=?
+		`UPDATE %s SET state='running', attempts=attempts+1, lease_owner=?, lease_ms=?, updated_ms=MAX(updated_ms,?)
 		 WHERE id=(SELECT id FROM %s WHERE state='pending' AND next_ms<=? AND expires_ms>? ORDER BY next_ms,id LIMIT 1)
 		 RETURNING %s`, q.t, q.t, cols), owner, ms(now.Add(lease)), ms(now), ms(now), ms(now)))
 	if errors.Is(err, sql.ErrNoRows) {
@@ -305,7 +339,7 @@ func (q *Queue) finish(ctx context.Context, id int64, owner string, to State, ne
 	now := q.cfg.Now()
 	var attempt int
 	err = tx.QueryRowContext(ctx, fmt.Sprintf(
-		`UPDATE %s SET state=?, reason=?, next_ms=?, lease_owner='', lease_ms=0, updated_ms=?
+		`UPDATE %s SET state=?, reason=?, next_ms=?, lease_owner='', lease_ms=0, updated_ms=MAX(updated_ms,?)
 		 WHERE id=? AND state='running' AND lease_owner=? RETURNING attempts`, q.t),
 		string(to), reason, ms(nextAt), ms(now), id, owner).Scan(&attempt)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -358,7 +392,7 @@ func (q *Queue) Recover(ctx context.Context) ([]Recovered, error) {
 		{`state='pending' AND expires_ms<=?`, Expired, "ttl elapsed before it could run"},
 	} {
 		rows, err := q.db.QueryContext(ctx, fmt.Sprintf(
-			`UPDATE %s SET state=?, reason=?, lease_owner='', lease_ms=0, updated_ms=? WHERE %s RETURNING id`, q.t, step.where),
+			`UPDATE %s SET state=?, reason=?, lease_owner='', lease_ms=0, updated_ms=MAX(updated_ms,?) WHERE %s RETURNING id`, q.t, step.where),
 			string(step.to), step.why, ms(now), ms(now))
 		if err != nil {
 			return out, err
@@ -434,7 +468,7 @@ func (q *Queue) Wake(ctx context.Context, subject string) (int64, error) {
 	}
 	now := q.cfg.Now()
 	res, err := q.db.ExecContext(ctx, fmt.Sprintf(
-		`UPDATE %s SET next_ms=?, updated_ms=? WHERE state='pending' AND subject=? AND next_ms>? AND expires_ms>?`, q.t),
+		`UPDATE %s SET next_ms=?, updated_ms=MAX(updated_ms,?) WHERE state='pending' AND subject=? AND next_ms>? AND expires_ms>?`, q.t),
 		ms(now), ms(now), subject, ms(now), ms(now))
 	if err != nil {
 		return 0, err
@@ -448,7 +482,7 @@ func (q *Queue) Wake(ctx context.Context, subject string) (int64, error) {
 func (q *Queue) WakeAll(ctx context.Context) (int64, error) {
 	now := q.cfg.Now()
 	res, err := q.db.ExecContext(ctx, fmt.Sprintf(
-		`UPDATE %s SET next_ms=?, updated_ms=? WHERE state='pending' AND next_ms>? AND expires_ms>?`, q.t),
+		`UPDATE %s SET next_ms=?, updated_ms=MAX(updated_ms,?) WHERE state='pending' AND next_ms>? AND expires_ms>?`, q.t),
 		ms(now), ms(now), ms(now), ms(now))
 	if err != nil {
 		return 0, err

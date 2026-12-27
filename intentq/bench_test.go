@@ -26,7 +26,7 @@ func benchQueue(b testing.TB, mod func(*Config)) (*Queue, *sql.DB, *benchClock) 
 	if mod != nil {
 		mod(&cfg)
 	}
-	db, err := sql.Open("sqlite", filepath.Join(b.TempDir(), "q.db")+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)")
+	db, err := sql.Open("sqlite", filepath.Join(b.TempDir(), "q.db")+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)")
 	if err != nil {
 		b.Fatal(err)
 	}
