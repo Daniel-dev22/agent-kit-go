@@ -8,6 +8,26 @@ import (
 	"time"
 )
 
+// An older binary (after a rollback) writes updated_ms without MAX, so it can end
+// below created_ms; the watermark must still cover the row's attempt.
+func TestPrunedWatermarkCoversCreatedUnderALoweredUpdated(t *testing.T) {
+	c := &clock{t: pruneEpoch}
+	q := newQ(t, filepath.Join(t.TempDir(), "q.db"), c, func(cfg *Config) { cfg.Retention = time.Hour })
+	c.advance(time.Minute)
+	at := c.now()
+	if _, created := prAttempt(t, q, "k", at); !created {
+		t.Fatal("first attempt not created")
+	}
+	if _, err := q.db.Exec(`UPDATE intents SET state='done', updated_ms=?`, ms(at.Add(-30*time.Second))); err != nil {
+		t.Fatal(err)
+	}
+	c.advance(2 * time.Hour)
+	if n, err := q.Prune(context.Background()); err != nil || n != 1 {
+		t.Fatalf("prune: n=%d err=%v", n, err)
+	}
+	prRefuse(t, q, "k", at)
+}
+
 // prRefuseAs asserts the enqueue is refused with want and stores no row.
 func prRefuseAs(t *testing.T, q *Queue, key string, at time.Time, want error) {
 	t.Helper()
