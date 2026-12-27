@@ -282,7 +282,7 @@ func TestPrunedConcurrentPruneNeverRecreatesKey(t *testing.T) {
 	c := &clock{t: pruneEpoch}
 	q := newQ(t, filepath.Join(t.TempDir(), "q.db"), c, nil)
 	const (
-		rounds    = 1
+		rounds    = 4
 		keys      = 32
 		resenders = 4
 	)
