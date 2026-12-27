@@ -374,7 +374,7 @@ func (p *prio) markerBudget(t *Tailer) int {
 
 // dueKey is a key with a marker to ship this Poll.
 type dueKey struct {
-	k               dkey
+	k                dkey
 	closed, standing bool
 }
 

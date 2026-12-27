@@ -775,7 +775,7 @@ func TestPriorityNoRawTextInStateOrMarkers(t *testing.T) {
 				if !markerRe.MatchString(txt) || strings.Contains(txt, secretPEM) || strings.Contains(txt, secretPass) {
 					t.Fatalf("marker text %q", txt)
 				}
-				id := txt[strings.LastIndex(txt, "first ")+len("first "):strings.LastIndex(txt, ")")]
+				id := txt[strings.LastIndex(txt, "first ")+len("first ") : strings.LastIndex(txt, ")")]
 				if !slices.Contains(firstIDs, id) {
 					t.Fatalf("marker first %q is not the ID of a queued first line %v", id, firstIDs)
 				}

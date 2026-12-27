@@ -20,7 +20,9 @@ func TestOnAckFiresOnlyForAppliedAcks(t *testing.T) {
 	}{
 		{"clean", func(s []uint64) Ack { return NewAck(4, 0) }, want{1, 4, 0, 0, 0, 0}},
 		{"duplicates", func(s []uint64) Ack { return NewAck(1, 3) }, want{1, 1, 3, 0, 0, 0}},
-		{"dead", func(s []uint64) Ack { return NewAck(2, 0, Rejection{Seq: s[0], Code: "schema"}, Rejection{Seq: s[1], Code: "schema"}) }, want{1, 2, 0, 2, 0, 0}},
+		{"dead", func(s []uint64) Ack {
+			return NewAck(2, 0, Rejection{Seq: s[0], Code: "schema"}, Rejection{Seq: s[1], Code: "schema"})
+		}, want{1, 2, 0, 2, 0, 0}},
 		{"held", func(s []uint64) Ack { return NewAck(3, 0, Rejection{Seq: s[0], Code: "busy", Retryable: true}) }, want{1, 3, 0, 0, 1, 1}},
 		{"mixed", func(s []uint64) Ack {
 			return NewAck(2, 0, Rejection{Seq: s[0], Code: "busy", Retryable: true}, Rejection{Seq: s[1], Code: "schema"})
