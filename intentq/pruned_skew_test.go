@@ -227,8 +227,8 @@ func TestPrunedAttemptSkewBound(t *testing.T) {
 	id := prRow(t, q)
 	before := prUpdated(t, q, "k")
 	far := c.now().Add(25 * time.Hour)
-	if _, _, created, err := q.Enqueue(ctx, Item{Key: "k", Kind: "clear", Attempted: far}); !errors.Is(err, ErrAttemptAhead) || created {
-		t.Fatalf("25h ahead: created=%v err=%v want ErrAttemptAhead", created, err)
+	if _, _, created, err := q.Enqueue(ctx, Item{Key: "k", Kind: "clear", Attempted: far}); !errors.Is(err, ErrMaybePruned) || created {
+		t.Fatalf("25h ahead: created=%v err=%v want ErrMaybePruned", created, err)
 	}
 	if got := prUpdated(t, q, "k"); got != before {
 		t.Fatalf("25h refusal moved updated_ms from %d to %d", before, got)
@@ -245,7 +245,7 @@ func TestPrunedAttemptSkewBound(t *testing.T) {
 	c2 := &clock{t: pruneEpoch}
 	q2 := newQ(t, filepath.Join(t.TempDir(), "q2.db"), c2, func(cfg *Config) { cfg.Retention = time.Hour })
 	id3 := prRow(t, q2)
-	if _, _, created, err := q2.Enqueue(ctx, Item{Key: "k", Kind: "clear", Attempted: c2.now().Add(25 * time.Hour)}); !errors.Is(err, ErrAttemptAhead) || created {
+	if _, _, created, err := q2.Enqueue(ctx, Item{Key: "k", Kind: "clear", Attempted: c2.now().Add(25 * time.Hour)}); !errors.Is(err, ErrMaybePruned) || created {
 		t.Fatalf("separate queue 25h ahead: created=%v err=%v", created, err)
 	}
 	prClaim(t, q2, id3)
@@ -265,11 +265,109 @@ func TestPrunedAttemptSkewBound(t *testing.T) {
 func TestPrunedAheadOfClockIsRetryable(t *testing.T) {
 	c := &clock{t: pruneEpoch}
 	q := newQ(t, filepath.Join(t.TempDir(), "q.db"), c, nil)
+	// Age the database past maxAttemptSkew so the refusal is ErrAttemptAhead, not ErrMaybePruned.
+	c.advance(maxAttemptSkew + time.Hour)
 	at := c.now().Add(time.Second)
 	prRefuseAs(t, q, "k", at, ErrAttemptAhead)
 	c.advance(2 * time.Second)
 	if _, created := prAttempt(t, q, "k", at); !created {
 		t.Fatal("same Attempted after the clock caught up must create")
+	}
+}
+
+// A row created at or after the attempt already covers it, even when the clock has stepped
+// back more than maxAttemptSkew and the attempt is far ahead of it: nothing is written.
+func TestPrunedExistingRowCoveringAttemptSurvivesLargeStepBack(t *testing.T) {
+	c := &clock{t: pruneEpoch}
+	q := newQ(t, filepath.Join(t.TempDir(), "q.db"), c, nil)
+	c.advance(25 * time.Hour)
+	id := prRow(t, q)
+	before := prUpdated(t, q, "k")
+	c.advance(-(maxAttemptSkew + time.Hour)) // clock now sits 25h before the row's creation
+	id2, created := prAttempt(t, q, "k", pruneEpoch.Add(25*time.Hour))
+	if created || id2 != id {
+		t.Fatalf("covered attempt after step back: id=%d/%d created=%v want existing row", id, id2, created)
+	}
+	if got := prUpdated(t, q, "k"); got != before {
+		t.Fatalf("covered attempt moved updated_ms from %d to %d", before, got)
+	}
+}
+
+// The skew bound is inclusive: an attempt exactly maxAttemptSkew ahead is accepted or waited
+// for, and one millisecond past it is ErrMaybePruned. Checked with no row and with an older row.
+func TestPrunedSkewBoundaryIsInclusive(t *testing.T) {
+	ctx := context.Background()
+	newAged := func(t *testing.T, withRow bool) (*Queue, *clock) {
+		c := &clock{t: pruneEpoch}
+		q := newQ(t, filepath.Join(t.TempDir(), "q.db"), c, nil)
+		c.advance(maxAttemptSkew + time.Hour)
+		if withRow {
+			prRow(t, q)
+		}
+		return q, c
+	}
+	t.Run("no row", func(t *testing.T) {
+		q, c := newAged(t, false)
+		prRefuseAs(t, q, "k", c.now().Add(maxAttemptSkew), ErrAttemptAhead)
+		prRefuseAs(t, q, "k2", c.now().Add(maxAttemptSkew+time.Millisecond), ErrMaybePruned)
+	})
+	t.Run("older row", func(t *testing.T) {
+		q, c := newAged(t, true)
+		if _, created := prAttempt(t, q, "k", c.now().Add(maxAttemptSkew)); created {
+			t.Fatal("older row at the skew boundary must return the existing row")
+		}
+		if _, _, created, err := q.Enqueue(ctx, Item{Key: "k", Kind: "clear", Attempted: c.now().Add(maxAttemptSkew + time.Millisecond)}); !errors.Is(err, ErrMaybePruned) || created {
+			t.Fatalf("older row one ms past the boundary: created=%v err=%v want ErrMaybePruned", created, err)
+		}
+	})
+}
+
+// A database recreated just before an accepted attempt has lost the row that accepted it.
+// Resending the same Attempted must be refused and must not insert a row.
+func TestPrunedRecreatedDatabaseRefusesResendOfAcceptedAttempt(t *testing.T) {
+	c := &clock{t: pruneEpoch}
+	q := newQ(t, filepath.Join(t.TempDir(), "q.db"), c, nil)
+	c.advance(maxAttemptSkew + time.Hour)
+	at := c.now()
+	if _, created := prAttempt(t, q, "k", at); !created {
+		t.Fatal("accepted attempt must create")
+	}
+	c2 := &clock{t: at.Add(-time.Second)}
+	q2 := newQ(t, filepath.Join(t.TempDir(), "recreated.db"), c2, nil)
+	prRefuse(t, q2, "k", at)
+}
+
+// Control: an aged database refuses an attempt ahead of the clock, then stores exactly one
+// row once the clock passes it.
+func TestPrunedAgedDatabaseInsertsOnceAfterClockCatchesUp(t *testing.T) {
+	c := &clock{t: pruneEpoch}
+	q := newQ(t, filepath.Join(t.TempDir(), "q.db"), c, nil)
+	c.advance(maxAttemptSkew + time.Hour)
+	at := c.now().Add(time.Second)
+	prRefuseAs(t, q, "k", at, ErrAttemptAhead)
+	c.advance(2 * time.Second)
+	if _, created := prAttempt(t, q, "k", at); !created {
+		t.Fatal("attempt after the clock caught up must create")
+	}
+	if _, created := prAttempt(t, q, "k", at); created {
+		t.Fatal("resend after the insert must not create a second row")
+	}
+	if n := prRows(t, q, "k"); n != 1 {
+		t.Fatalf("rows after attempt and resend: %d want 1", n)
+	}
+}
+
+// Reopening an existing database must leave opened_ms as first written.
+func TestPrunedReopenKeepsOpenedMs(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "q.db")
+	newQ(t, path, &clock{t: pruneEpoch}, nil)
+	q := newQ(t, path, &clock{t: pruneEpoch.Add(time.Hour)}, nil)
+	var opened int64
+	if err := q.db.QueryRow(`SELECT opened_ms FROM intents_pruned WHERE id=1`).Scan(&opened); err != nil {
+		t.Fatal(err)
+	}
+	if opened != ms(pruneEpoch) {
+		t.Fatalf("reopen moved opened_ms to %d want %d", opened, ms(pruneEpoch))
 	}
 }
 

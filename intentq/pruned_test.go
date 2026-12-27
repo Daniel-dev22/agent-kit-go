@@ -126,7 +126,8 @@ func TestPrunedDoneThenPrunedRefusesResend(t *testing.T) {
 func TestPrunedAttemptedLaterThanNowRefused(t *testing.T) {
 	c := &clock{t: pruneEpoch}
 	q := newQ(t, filepath.Join(t.TempDir(), "q.db"), c, nil)
-	c.advance(time.Minute)
+	// Age the database past maxAttemptSkew so that "no row" is known to mean never queued.
+	c.advance(maxAttemptSkew + time.Minute)
 	prRefuseAs(t, q, "k", c.now().Add(time.Second), ErrAttemptAhead)
 }
 

@@ -42,20 +42,22 @@ var ErrNotOwner = errors.New("intentq: intent is not running under this owner")
 var ErrNotFound = errors.New("intentq: intent not found")
 
 // ErrMaybePruned is returned by Enqueue for an Item with Attempted set when no row has
-// the key and one may have existed and been pruned since that time. Nothing is stored:
+// the key and one may have existed and been pruned since that time, and for an Attempted
+// ahead of the clock that waiting cannot clear (see ErrAttemptAhead). The answer is final:
 // the caller cannot know whether the earlier attempt ran, so it must not resend.
 var ErrMaybePruned = errors.New("intentq: an earlier attempt may have run and been pruned")
 
-// ErrAttemptAhead is returned by Enqueue when Attempted is later than the queue's
-// clock (which stepped back) and the watermark does not already refuse it. Nothing is
-// stored. The caller retries later with the SAME Attempted; stamping a new one would
-// defeat the guard.
+// ErrAttemptAhead is returned by Enqueue when Attempted is later than the queue's clock,
+// by at most maxAttemptSkew, and the database is old enough to know the key was never
+// queued: the watermark table was opened more than maxAttemptSkew before Attempted.
+// Nothing is stored. The caller retries later with the SAME Attempted; stamping a new one
+// would defeat the guard.
 var ErrAttemptAhead = errors.New("intentq: attempted time is ahead of the clock, retry with the same value")
 
-// maxAttemptSkew bounds how far ahead of the clock an Attempted time may move a row's
-// updated_ms, so one wrong value cannot push the watermark far enough to refuse every
-// later attempt. A larger clock step, with the row pruned before the clock catches up,
-// is not covered.
+// maxAttemptSkew bounds how far ahead of the clock an Attempted time may be and still be
+// waited for or move a row's updated_ms, so one wrong value cannot retry for days or push
+// the watermark far enough to refuse every later attempt. A larger clock step is not
+// covered.
 const maxAttemptSkew = 24 * time.Hour
 
 var identRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,62}$`)
@@ -156,12 +158,13 @@ func (q *Queue) watermark(ctx context.Context) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	opened := ms(q.cfg.Now())
 	if _, err := tx.ExecContext(ctx, fmt.Sprintf(
-		`CREATE TABLE IF NOT EXISTS %s_pruned (id INTEGER PRIMARY KEY CHECK (id=1), through_ms INTEGER NOT NULL)`, q.t)); err != nil {
+		`CREATE TABLE IF NOT EXISTS %s_pruned (id INTEGER PRIMARY KEY CHECK (id=1), through_ms INTEGER NOT NULL, opened_ms INTEGER NOT NULL)`, q.t)); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, fmt.Sprintf(
-		`INSERT OR IGNORE INTO %s_pruned(id,through_ms) VALUES(1,?)`, q.t), ms(q.cfg.Now())); err != nil {
+		`INSERT OR IGNORE INTO %s_pruned(id,through_ms,opened_ms) VALUES(1,?,?)`, q.t), opened, opened); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, fmt.Sprintf(
@@ -241,10 +244,11 @@ func (q *Queue) enqueueAttempted(ctx context.Context, it Item, now time.Time, tt
 	if err != nil {
 		return 0, "", false, err
 	}
-	if n == 0 && at > ms(now.Add(maxAttemptSkew)) {
-		return 0, "", false, ErrAttemptAhead
-	}
+	// A row created at or after the attempt already covers it, whatever the clock says.
 	if n == 0 && created < at {
+		if at > ms(now.Add(maxAttemptSkew)) {
+			return 0, "", false, ErrMaybePruned
+		}
 		// The row predates the attempt: make its eventual prune cover the attempt,
 		// even when the clock has stepped back to before it.
 		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`UPDATE %s SET updated_ms=MAX(updated_ms,?,?) WHERE id=?`, q.t), ms(now), at, id); err != nil {
@@ -257,18 +261,21 @@ func (q *Queue) enqueueAttempted(ctx context.Context, it Item, now time.Time, tt
 	return id, State(st), n == 1, nil
 }
 
-// refusal names why a guarded insert stored nothing. The watermark comes first: it
-// refuses for good, while an attempt ahead of the clock can be retried.
+// refusal names why a guarded insert stored nothing. Only an attempt that is ahead of the
+// clock, within maxAttemptSkew, past the watermark and well after the database was opened
+// is worth waiting for: a database recreated close to the attempt lost what it held, so
+// "no row" there does not mean the attempt never ran.
 func (q *Queue) refusal(ctx context.Context, tx *sql.Tx, at, now int64) error {
-	var through int64
-	err := tx.QueryRowContext(ctx, fmt.Sprintf(`SELECT through_ms FROM %s_pruned WHERE id=1`, q.t)).Scan(&through)
+	var through, opened int64
+	err := tx.QueryRowContext(ctx, fmt.Sprintf(`SELECT through_ms,opened_ms FROM %s_pruned WHERE id=1`, q.t)).Scan(&through, &opened)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrMaybePruned
 	}
 	if err != nil {
 		return err
 	}
-	if through < at && at > now {
+	skew := maxAttemptSkew.Milliseconds()
+	if through < at && at > now && at <= now+skew && at > opened+skew {
 		return ErrAttemptAhead
 	}
 	return ErrMaybePruned
